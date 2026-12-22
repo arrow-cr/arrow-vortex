@@ -1,0 +1,13 @@
+[package]
+name = "vortex-pco-shim"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "vortex_pco_shim"
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+pco = "1.0.2"
+half = "2.7.1"

@@ -1,0 +1,33 @@
+name: arrow-vortex
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Vortex 0.76.0 (vortex.dev) wire-compatible columnar file format reader and writer
+  with VTXF container, FlatBuffers Postscript/Footer/DType/Layout metadata, cascading
+  BtrBlocks-style encodings (Constant, FastLanes FOR+BitPacked/Delta/RLE, RunEnd,
+  Dictionary, VarBinView, Primitive, Bool, List/ListView, Struct, Sequence, Sparse,
+  DateTimeParts, Zstd, FSST, ALP, ALPRD, Pco), zone-map statistics pruning, projection
+  pushdown, and fast random-access slicing under `Arrow::Vortex`.
+
+scripts:
+  postinstall: make -C native
+
+dependencies:
+  arrow-array:
+    github: arrow-cr/arrow-array
+    branch: main
+  arrow-select:
+    github: arrow-cr/arrow-select
+    branch: main
+  arrow-ipc:
+    github: arrow-cr/arrow-ipc
+    branch: main
+  object-store:
+    github: object-store-cr/object-store
+    branch: main
+
+crystal: '>= 1.22.0'
+license: MIT

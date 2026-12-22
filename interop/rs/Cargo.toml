@@ -1,0 +1,16 @@
+[package]
+name = "vortex_rs_interop"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+vortex = { version = "=0.77.0", features = ["files", "zstd", "tokio"] }
+vortex-btrblocks = { version = "=0.77.0", features = ["zstd", "pco"] }
+arrow-array = "58.3"
+arrow-schema = "58.3"
+arrow-buffer = "58.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
