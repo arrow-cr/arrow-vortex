@@ -2546,6 +2546,7 @@ module Arrow
         dict_cache : Hash(UInt64, Arrow::ColumnArray)?,
         preserve_dictionary : Bool = false,
         scan_ctx : ScanIOContext? = nil,
+        execution_context : Fiber::ExecutionContext? = nil,
       ) : Arrow::ColumnArray
         clamped_start = Math.max(start_row, 0_i64)
         clamped_end = Math.min(end_row, node.row_count.to_i64)
@@ -2555,14 +2556,14 @@ module Arrow
 
         if metadata.transparent_wrapper?(node)
           raise Error.new("Vortex layout #{metadata.layout_id(node)} missing data child") if node.children.empty?
-          return read_layout_range(io, metadata, node.children[0], dtype, clamped_start, clamped_end, pool, dict_cache, preserve_dictionary: preserve_dictionary, scan_ctx: scan_ctx)
+          return read_layout_range(io, metadata, node.children[0], dtype, clamped_start, clamped_end, pool, dict_cache, preserve_dictionary: preserve_dictionary, scan_ctx: scan_ctx, execution_context: execution_context)
         end
 
         id = metadata.layout_id(node)
         case id
         when LAYOUT_ZONED, LAYOUT_STATS
           raise Error.new("Vortex layout #{id} missing data child") if node.children.empty?
-          read_layout_range(io, metadata, node.children[0], dtype, clamped_start, clamped_end, pool, dict_cache, preserve_dictionary: preserve_dictionary, scan_ctx: scan_ctx)
+          read_layout_range(io, metadata, node.children[0], dtype, clamped_start, clamped_end, pool, dict_cache, preserve_dictionary: preserve_dictionary, scan_ctx: scan_ctx, execution_context: execution_context)
         when LAYOUT_FLAT
           raise Error.new("Vortex FlatLayout missing segment") if node.segments.empty?
           seg_id = node.segments[0]
@@ -2585,24 +2586,74 @@ module Arrow
               fsst_cache_key: segment_fsst_key(metadata, spec),
               start_row: clamped_start.to_i32,
               slice_len: slice_len,
+              execution_context: execution_context,
             )
           end
         when LAYOUT_CHUNKED
-          parts = [] of Arrow::ColumnArray
+          overlaps = [] of {LayoutNode, Int64, Int64}
           acc = 0_i64
+          node.children.each do |child|
+            crc = child.row_count.to_i64
+            c_start = acc
+            c_end = acc + crc
+            acc = c_end
+            next if c_end <= clamped_start || c_start >= clamped_end
+            ls = Math.max(clamped_start, c_start) - c_start
+            le = Math.min(clamped_end, c_end) - c_start
+            overlaps << {child, ls, le}
+          end
+          return Codec.build_empty_array(dtype, pool) if overlaps.empty?
+          if overlaps.size == 1
+            child, ls, le = overlaps[0]
+            return read_layout_range(io, metadata, child, dtype, ls, le, pool, dict_cache, preserve_dictionary: preserve_dictionary, scan_ctx: scan_ctx, execution_context: execution_context)
+          end
+
+          {% if flag?(:execution_context) %}
+            if execution_context && thread_safe_io?(io) && (clamped_end - clamped_start) >= 16_384_i64
+              n_tasks = overlaps.size
+              pparts = Array(Arrow::ColumnArray?).new(n_tasks, nil)
+              wg = WaitGroup.new(n_tasks)
+              first_err = Atomic(Exception?).new(nil)
+              begin
+                begin
+                  overlaps.each_with_index do |(child, ls, le), idx|
+                    execution_context.spawn do
+                      begin
+                        pparts[idx] = read_layout_range(io, metadata, child, dtype, ls, le, pool, nil, preserve_dictionary: preserve_dictionary, scan_ctx: scan_ctx, execution_context: nil)
+                      rescue ex
+                        first_err.compare_and_set(nil, ex)
+                      ensure
+                        wg.done
+                      end
+                    end
+                  end
+                  if pctx = execution_context.as?(Fiber::ExecutionContext::Parallel)
+                    pctx.scale_up(to: Math.min(n_tasks, System.cpu_count.to_i32))
+                  end
+                ensure
+                  wg.wait
+                end
+                if ex = first_err.get
+                  raise ex
+                end
+                final_parts = pparts.map(&.not_nil!)
+                begin
+                  return concat_column_parts(final_parts, pool)
+                ensure
+                  final_parts.each(&.release)
+                end
+              rescue ex
+                pparts.each(&.try(&.release))
+                raise ex
+              end
+            end
+          {% end %}
+
+          parts = Array(Arrow::ColumnArray).new(overlaps.size)
           begin
-            node.children.each do |child|
-              crc = child.row_count.to_i64
-              c_start = acc
-              c_end = acc + crc
-              acc = c_end
-              next if c_end <= clamped_start || c_start >= clamped_end
-              ls = Math.max(clamped_start, c_start) - c_start
-              le = Math.min(clamped_end, c_end) - c_start
+            overlaps.each do |(child, ls, le)|
               parts << read_layout_range(io, metadata, child, dtype, ls, le, pool, dict_cache, preserve_dictionary: preserve_dictionary, scan_ctx: scan_ctx)
             end
-            return Codec.build_empty_array(dtype, pool) if parts.empty?
-            return parts[0] if parts.size == 1
             begin
               concat_column_parts(parts, pool)
             ensure
@@ -2717,7 +2768,8 @@ module Arrow
                     wg.add
                     execution_context.spawn do
                       begin
-                        pcols[pos] = read_layout_range(io, metadata, fnode, fdt, start_row, end_row, pool, nil, preserve_dictionary: preserve_dictionary, scan_ctx: scan_ctx)
+                        col_ec = (fdt.tag.utf8? || fdt.tag.binary?) ? execution_context : nil
+                        pcols[pos] = read_layout_range(io, metadata, fnode, fdt, start_row, end_row, pool, nil, preserve_dictionary: preserve_dictionary, scan_ctx: scan_ctx, execution_context: col_ec)
                       rescue ex
                         first_err.compare_and_set(nil, ex)
                       ensure
@@ -2748,7 +2800,7 @@ module Arrow
             col_indices.each do |ci|
               fnode = root.children[ci + offset]? || raise Error.new("Missing field child #{ci} in root StructLayout")
               fdt = metadata.dtype.field_dtypes[ci]
-              cols << read_layout_range(io, metadata, fnode, fdt, start_row, end_row, pool, dict_cache, preserve_dictionary: preserve_dictionary, scan_ctx: scan_ctx)
+              cols << read_layout_range(io, metadata, fnode, fdt, start_row, end_row, pool, dict_cache, preserve_dictionary: preserve_dictionary, scan_ctx: scan_ctx, execution_context: execution_context)
             end
             actual_schema = preserve_dictionary ? schema_for_columns(out_schema, cols) : out_schema
             Arrow::RecordBatch.new(actual_schema, cols, row_len.to_i32, nil)

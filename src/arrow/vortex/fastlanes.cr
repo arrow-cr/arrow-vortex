@@ -18,19 +18,171 @@ module Arrow
         ((i & 15) << 6) + (FL_ORDER[(i >> 4) & 7] << 3) + (i >> 7)
       end
 
-      # Unpacks a single 1024-element FastLanes bit-packed chunk of unsigned `T` (UInt8/UInt16/UInt32/UInt64).
-      def unpack_chunk(packed : Bytes, chunk_byte_offset : Int32, bit_width : Int32, t : T.class, dst : Slice(T)) : Nil forall T
-        if bit_width == 0
-          dst.fill(T.zero)
-          return
+      # Compile-time bit-width specialized FastLanes unpack macro body.
+      # Unrolls `row` at compile time inside its own dedicated `@[NoInline]` kernel
+      # so each bit width is a small L1-I-cache-hot NEON function with zero register
+      # pressure from the dispatch switch table.
+      private macro fl_unpack_body(chunk_ptr, dst_ptr, bw, t_bits, log2_bits, lanes, elem_t, has_for, ref_val)
+        mask = ({{elem_t}}.new(1) << {{bw}}) &- {{elem_t}}.new(1)
+        {% fl_ord = [0, 4, 2, 6, 1, 5, 3, 7] %}
+        {% for row in 0...t_bits %}
+          {% row_base = (fl_ord[row >> 3] << 4) + ((row & 7) << 7) %}
+          {% start_bit = row * bw %}
+          {% word = start_bit >> log2_bits %}
+          {% shift = start_bit & (t_bits - 1) %}
+          {% rem = t_bits - shift %}
+          src_lo = {{chunk_ptr}} + {{lanes * word}}
+          dst_row = {{dst_ptr}} + {{row_base}}
+          {% if rem >= bw %}
+            {% if shift == 0 %}
+              {{lanes}}.times do |lane|
+                v = src_lo[lane] & mask
+                {% if has_for %}
+                  dst_row[lane] = v &+ {{ref_val}}
+                {% else %}
+                  dst_row[lane] = v
+                {% end %}
+              end
+            {% elsif rem == bw %}
+              {{lanes}}.times do |lane|
+                v = src_lo[lane] >> {{shift}}
+                {% if has_for %}
+                  dst_row[lane] = v &+ {{ref_val}}
+                {% else %}
+                  dst_row[lane] = v
+                {% end %}
+              end
+            {% else %}
+              {{lanes}}.times do |lane|
+                v = (src_lo[lane] >> {{shift}}) & mask
+                {% if has_for %}
+                  dst_row[lane] = v &+ {{ref_val}}
+                {% else %}
+                  dst_row[lane] = v
+                {% end %}
+              end
+            {% end %}
+          {% else %}
+            src_hi = src_lo + {{lanes}}
+            {{lanes}}.times do |lane|
+              v = ((src_lo[lane] >> {{shift}}) | (src_hi[lane] << {{rem}})) & mask
+              {% if has_for %}
+                dst_row[lane] = v &+ {{ref_val}}
+              {% else %}
+                dst_row[lane] = v
+              {% end %}
+            end
+          {% end %}
+        {% end %}
+      end
+
+      private macro fl_pack_body(in_ptr, chunk_ptr, bw, t_bits, log2_bits, lanes, elem_t)
+        mask = ({{elem_t}}.new(1) << {{bw}}) &- {{elem_t}}.new(1)
+        {% fl_ord = [0, 4, 2, 6, 1, 5, 3, 7] %}
+        {% for row in 0...t_bits %}
+          {% row_base = (fl_ord[row >> 3] << 4) + ((row & 7) << 7) %}
+          {% start_bit = row * bw %}
+          {% word = start_bit >> log2_bits %}
+          {% shift = start_bit & (t_bits - 1) %}
+          {% rem = t_bits - shift %}
+          src_row = {{in_ptr}} + {{row_base}}
+          dst_lo = {{chunk_ptr}} + {{lanes * word}}
+          {% if rem >= bw %}
+            {% if shift == 0 %}
+              {{lanes}}.times { |lane| dst_lo[lane] = src_row[lane] & mask }
+            {% else %}
+              {{lanes}}.times { |lane| dst_lo[lane] |= ((src_row[lane] & mask) << {{shift}}) }
+            {% end %}
+          {% else %}
+            dst_hi = dst_lo + {{lanes}}
+            {{lanes}}.times do |lane|
+              val = src_row[lane] & mask
+              dst_lo[lane] |= (val << {{shift}})
+              dst_hi[lane] = (val >> {{rem}})
+            end
+          {% end %}
+        {% end %}
+      end
+
+      # Generate isolated `@[NoInline]` specialized kernels per bit width so the
+      # dispatch function stays tiny and each kernel stays 100% L1-I-cache-resident.
+      {% for bw in 1..7 %}
+        @[NoInline]
+        private def unpack_u8_bw{{bw}}(chunk_ptr : Pointer(UInt8), dst_ptr : Pointer(UInt8)) : Nil
+          fl_unpack_body(chunk_ptr, dst_ptr, {{bw}}, 8, 3, 128, UInt8, false, 0_u8)
         end
 
+        @[NoInline]
+        private def unpack_for_u8_bw{{bw}}(chunk_ptr : Pointer(UInt8), dst_ptr : Pointer(UInt8), ref_val : UInt8) : Nil
+          fl_unpack_body(chunk_ptr, dst_ptr, {{bw}}, 8, 3, 128, UInt8, true, ref_val)
+        end
+
+        @[NoInline]
+        private def pack_u8_bw{{bw}}(in_ptr : Pointer(UInt8), chunk_ptr : Pointer(UInt8)) : Nil
+          fl_pack_body(in_ptr, chunk_ptr, {{bw}}, 8, 3, 128, UInt8)
+        end
+      {% end %}
+
+      {% for bw in 1..15 %}
+        @[NoInline]
+        private def unpack_u16_bw{{bw}}(chunk_ptr : Pointer(UInt16), dst_ptr : Pointer(UInt16)) : Nil
+          fl_unpack_body(chunk_ptr, dst_ptr, {{bw}}, 16, 4, 64, UInt16, false, 0_u16)
+        end
+
+        @[NoInline]
+        private def unpack_for_u16_bw{{bw}}(chunk_ptr : Pointer(UInt16), dst_ptr : Pointer(UInt16), ref_val : UInt16) : Nil
+          fl_unpack_body(chunk_ptr, dst_ptr, {{bw}}, 16, 4, 64, UInt16, true, ref_val)
+        end
+
+        @[NoInline]
+        private def pack_u16_bw{{bw}}(in_ptr : Pointer(UInt16), chunk_ptr : Pointer(UInt16)) : Nil
+          fl_pack_body(in_ptr, chunk_ptr, {{bw}}, 16, 4, 64, UInt16)
+        end
+      {% end %}
+
+      {% for bw in 1..31 %}
+        @[NoInline]
+        private def unpack_u32_bw{{bw}}(chunk_ptr : Pointer(UInt32), dst_ptr : Pointer(UInt32)) : Nil
+          fl_unpack_body(chunk_ptr, dst_ptr, {{bw}}, 32, 5, 32, UInt32, false, 0_u32)
+        end
+
+        @[NoInline]
+        private def unpack_for_u32_bw{{bw}}(chunk_ptr : Pointer(UInt32), dst_ptr : Pointer(UInt32), ref_val : UInt32) : Nil
+          fl_unpack_body(chunk_ptr, dst_ptr, {{bw}}, 32, 5, 32, UInt32, true, ref_val)
+        end
+      {% end %}
+
+      {% for bw in 1..24 %}
+        @[NoInline]
+        private def pack_u32_bw{{bw}}(in_ptr : Pointer(UInt32), chunk_ptr : Pointer(UInt32)) : Nil
+          fl_pack_body(in_ptr, chunk_ptr, {{bw}}, 32, 5, 32, UInt32)
+        end
+      {% end %}
+
+      {% for bw in 1..32 %}
+        @[NoInline]
+        private def unpack_u64_bw{{bw}}(chunk_ptr : Pointer(UInt64), dst_ptr : Pointer(UInt64)) : Nil
+          fl_unpack_body(chunk_ptr, dst_ptr, {{bw}}, 64, 6, 16, UInt64, false, 0_u64)
+        end
+
+        @[NoInline]
+        private def unpack_for_u64_bw{{bw}}(chunk_ptr : Pointer(UInt64), dst_ptr : Pointer(UInt64), ref_val : UInt64) : Nil
+          fl_unpack_body(chunk_ptr, dst_ptr, {{bw}}, 64, 6, 16, UInt64, true, ref_val)
+        end
+      {% end %}
+
+      {% for bw in 1..24 %}
+        @[NoInline]
+        private def pack_u64_bw{{bw}}(in_ptr : Pointer(UInt64), chunk_ptr : Pointer(UInt64)) : Nil
+          fl_pack_body(in_ptr, chunk_ptr, {{bw}}, 64, 6, 16, UInt64)
+        end
+      {% end %}
+
+      @[NoInline]
+      private def unpack_generic(chunk_ptr : Pointer(T), dst_ptr : Pointer(T), bit_width : Int32, t : T.class) : Nil forall T
         t_bits = {% if T == UInt8 %} 8 {% elsif T == UInt16 %} 16 {% elsif T == UInt32 %} 32 {% else %} 64 {% end %}
         log2_bits = {% if T == UInt8 %} 3 {% elsif T == UInt16 %} 4 {% elsif T == UInt32 %} 5 {% else %} 6 {% end %}
         lanes = {% if T == UInt8 %} 128 {% elsif T == UInt16 %} 64 {% elsif T == UInt32 %} 32 {% else %} 16 {% end %}
-
-        chunk_ptr = (packed.to_unsafe + chunk_byte_offset).as(Pointer(T))
-        dst_ptr = dst.to_unsafe
         fl = FL_ORDER.to_unsafe
 
         if bit_width == t_bits
@@ -53,32 +205,19 @@ module Arrow
           src_lo = chunk_ptr + lanes * word
           dst_row = dst_ptr + row_base
           if rem >= bit_width
-            lanes.times do |lane|
-              dst_row[lane] = (src_lo[lane] >> shift) & mask
-            end
+            lanes.times { |lane| dst_row[lane] = (src_lo[lane] >> shift) & mask }
           else
             src_hi = src_lo + lanes
-            lanes.times do |lane|
-              dst_row[lane] = ((src_lo[lane] >> shift) | (src_hi[lane] << rem)) & mask
-            end
+            lanes.times { |lane| dst_row[lane] = ((src_lo[lane] >> shift) | (src_hi[lane] << rem)) & mask }
           end
         end
       end
 
-      # Fused FastLanes BitUnpack + Frame-of-Reference (`&+ ref_val`) in a single
-      # SIMD-friendly pass writing directly into `dst`.
-      def unpack_chunk_for(packed : Bytes, chunk_byte_offset : Int32, bit_width : Int32, ref_val : T, t : T.class, dst : Slice(T)) : Nil forall T
-        if bit_width == 0
-          dst.fill(ref_val)
-          return
-        end
-
+      @[NoInline]
+      private def unpack_for_generic(chunk_ptr : Pointer(T), dst_ptr : Pointer(T), bit_width : Int32, ref_val : T, t : T.class) : Nil forall T
         t_bits = {% if T == UInt8 %} 8 {% elsif T == UInt16 %} 16 {% elsif T == UInt32 %} 32 {% else %} 64 {% end %}
         log2_bits = {% if T == UInt8 %} 3 {% elsif T == UInt16 %} 4 {% elsif T == UInt32 %} 5 {% else %} 6 {% end %}
         lanes = {% if T == UInt8 %} 128 {% elsif T == UInt16 %} 64 {% elsif T == UInt32 %} 32 {% else %} 16 {% end %}
-
-        chunk_ptr = (packed.to_unsafe + chunk_byte_offset).as(Pointer(T))
-        dst_ptr = dst.to_unsafe
         fl = FL_ORDER.to_unsafe
 
         if bit_width == t_bits
@@ -101,16 +240,133 @@ module Arrow
           src_lo = chunk_ptr + lanes * word
           dst_row = dst_ptr + row_base
           if rem >= bit_width
-            lanes.times do |lane|
-              dst_row[lane] = ((src_lo[lane] >> shift) & mask) &+ ref_val
-            end
+            lanes.times { |lane| dst_row[lane] = ((src_lo[lane] >> shift) & mask) &+ ref_val }
           else
             src_hi = src_lo + lanes
+            lanes.times { |lane| dst_row[lane] = (((src_lo[lane] >> shift) | (src_hi[lane] << rem)) & mask) &+ ref_val }
+          end
+        end
+      end
+
+      @[NoInline]
+      private def pack_generic(in_ptr : Pointer(T), chunk_ptr : Pointer(T), bit_width : Int32, t : T.class) : Nil forall T
+        t_bits = {% if T == UInt8 %} 8 {% elsif T == UInt16 %} 16 {% elsif T == UInt32 %} 32 {% else %} 64 {% end %}
+        log2_bits = {% if T == UInt8 %} 3 {% elsif T == UInt16 %} 4 {% elsif T == UInt32 %} 5 {% else %} 6 {% end %}
+        lanes = {% if T == UInt8 %} 128 {% elsif T == UInt16 %} 64 {% elsif T == UInt32 %} 32 {% else %} 16 {% end %}
+        fl = FL_ORDER.to_unsafe
+
+        if bit_width == t_bits
+          t_bits.times do |row|
+            row_base = (fl[row >> 3] << 4) + ((row & 7) << 7)
+            src_row = in_ptr + row_base
+            dst_row = chunk_ptr + lanes * row
+            lanes.times { |lane| dst_row[lane] = src_row[lane] }
+          end
+          return
+        end
+
+        mask = (T.new(1) << bit_width) &- T.new(1)
+        t_bits.times do |row|
+          row_base = (fl[row >> 3] << 4) + ((row & 7) << 7)
+          src_row = in_ptr + row_base
+          start_bit = row * bit_width
+          word = start_bit >> log2_bits
+          shift = start_bit & (t_bits - 1)
+          rem = t_bits - shift
+          dst_lo = chunk_ptr + lanes * word
+          if rem >= bit_width
             lanes.times do |lane|
-              dst_row[lane] = (((src_lo[lane] >> shift) | (src_hi[lane] << rem)) & mask) &+ ref_val
+              val = src_row[lane] & mask
+              dst_lo[lane] |= (val << shift)
+            end
+          else
+            dst_hi = dst_lo + lanes
+            lanes.times do |lane|
+              val = src_row[lane] & mask
+              dst_lo[lane] |= (val << shift)
+              dst_hi[lane] |= (val >> rem)
             end
           end
         end
+      end
+
+      # Unpacks a single 1024-element FastLanes bit-packed chunk of unsigned `T` (UInt8/UInt16/UInt32/UInt64).
+      def unpack_chunk(packed : Bytes, chunk_byte_offset : Int32, bit_width : Int32, t : T.class, dst : Slice(T)) : Nil forall T
+        if bit_width == 0
+          dst.fill(T.zero)
+          return
+        end
+
+        chunk_ptr = (packed.to_unsafe + chunk_byte_offset).as(Pointer(T))
+        dst_ptr = dst.to_unsafe
+
+        {% if T == UInt8 %}
+          case bit_width
+          {% for bw in 1..7 %}
+          when {{bw}} then unpack_u8_bw{{bw}}(chunk_ptr, dst_ptr); return
+          {% end %}
+          end
+        {% elsif T == UInt16 %}
+          case bit_width
+          {% for bw in 1..15 %}
+          when {{bw}} then unpack_u16_bw{{bw}}(chunk_ptr, dst_ptr); return
+          {% end %}
+          end
+        {% elsif T == UInt32 %}
+          case bit_width
+          {% for bw in 1..31 %}
+          when {{bw}} then unpack_u32_bw{{bw}}(chunk_ptr, dst_ptr); return
+          {% end %}
+          end
+        {% else %}
+          case bit_width
+          {% for bw in 1..32 %}
+          when {{bw}} then unpack_u64_bw{{bw}}(chunk_ptr, dst_ptr); return
+          {% end %}
+          end
+        {% end %}
+
+        unpack_generic(chunk_ptr, dst_ptr, bit_width, T)
+      end
+
+      # Fused FastLanes BitUnpack + Frame-of-Reference (`&+ ref_val`) in a single
+      # SIMD-friendly pass writing directly into `dst`.
+      def unpack_chunk_for(packed : Bytes, chunk_byte_offset : Int32, bit_width : Int32, ref_val : T, t : T.class, dst : Slice(T)) : Nil forall T
+        if bit_width == 0
+          dst.fill(ref_val)
+          return
+        end
+
+        chunk_ptr = (packed.to_unsafe + chunk_byte_offset).as(Pointer(T))
+        dst_ptr = dst.to_unsafe
+
+        {% if T == UInt8 %}
+          case bit_width
+          {% for bw in 1..7 %}
+          when {{bw}} then unpack_for_u8_bw{{bw}}(chunk_ptr, dst_ptr, ref_val); return
+          {% end %}
+          end
+        {% elsif T == UInt16 %}
+          case bit_width
+          {% for bw in 1..15 %}
+          when {{bw}} then unpack_for_u16_bw{{bw}}(chunk_ptr, dst_ptr, ref_val); return
+          {% end %}
+          end
+        {% elsif T == UInt32 %}
+          case bit_width
+          {% for bw in 1..31 %}
+          when {{bw}} then unpack_for_u32_bw{{bw}}(chunk_ptr, dst_ptr, ref_val); return
+          {% end %}
+          end
+        {% else %}
+          case bit_width
+          {% for bw in 1..32 %}
+          when {{bw}} then unpack_for_u64_bw{{bw}}(chunk_ptr, dst_ptr, ref_val); return
+          {% end %}
+          end
+        {% end %}
+
+        unpack_for_generic(chunk_ptr, dst_ptr, bit_width, ref_val, T)
       end
 
       # Exact O(1) random-access unpacker for a single element `elem_idx` (including
@@ -155,51 +411,41 @@ module Arrow
       # Packs a single 1024-element FastLanes bit-packed chunk of unsigned `T`.
       def pack_chunk(input : Slice(T), bit_width : Int32, t : T.class, dst : Bytes, chunk_byte_offset : Int32) : Nil forall T
         return if bit_width == 0
-        t_bits = {% if T == UInt8 %} 8 {% elsif T == UInt16 %} 16 {% elsif T == UInt32 %} 32 {% else %} 64 {% end %}
-        log2_bits = {% if T == UInt8 %} 3 {% elsif T == UInt16 %} 4 {% elsif T == UInt32 %} 5 {% else %} 6 {% end %}
-        lanes = {% if T == UInt8 %} 128 {% elsif T == UInt16 %} 64 {% elsif T == UInt32 %} 32 {% else %} 16 {% end %}
-
         in_ptr = input.to_unsafe
         chunk_ptr = (dst.to_unsafe + chunk_byte_offset).as(Pointer(T))
-        fl = FL_ORDER.to_unsafe
 
-        if bit_width == t_bits
-          t_bits.times do |row|
-            row_base = (fl[row >> 3] << 4) + ((row & 7) << 7)
-            src_row = in_ptr + row_base
-            dst_row = chunk_ptr + lanes * row
-            lanes.times { |lane| dst_row[lane] = src_row[lane] }
+        {% if T == UInt8 %}
+          case bit_width
+          {% for bw in 1..7 %}
+          when {{bw}} then pack_u8_bw{{bw}}(in_ptr, chunk_ptr); return
+          {% end %}
           end
-          return
-        end
+        {% elsif T == UInt16 %}
+          case bit_width
+          {% for bw in 1..15 %}
+          when {{bw}} then pack_u16_bw{{bw}}(in_ptr, chunk_ptr); return
+          {% end %}
+          end
+        {% elsif T == UInt32 %}
+          case bit_width
+          {% for bw in 1..24 %}
+          when {{bw}} then pack_u32_bw{{bw}}(in_ptr, chunk_ptr); return
+          {% end %}
+          end
+        {% else %}
+          case bit_width
+          {% for bw in 1..24 %}
+          when {{bw}} then pack_u64_bw{{bw}}(in_ptr, chunk_ptr); return
+          {% end %}
+          end
+        {% end %}
 
-        mask = (T.new(1) << bit_width) &- T.new(1)
-        t_bits.times do |row|
-          row_base = (fl[row >> 3] << 4) + ((row & 7) << 7)
-          src_row = in_ptr + row_base
-          start_bit = row * bit_width
-          word = start_bit >> log2_bits
-          shift = start_bit & (t_bits - 1)
-          rem = t_bits - shift
-          dst_lo = chunk_ptr + lanes * word
-          if rem >= bit_width
-            lanes.times do |lane|
-              val = src_row[lane] & mask
-              dst_lo[lane] |= (val << shift)
-            end
-          else
-            dst_hi = dst_lo + lanes
-            lanes.times do |lane|
-              val = src_row[lane] & mask
-              dst_lo[lane] |= (val << shift)
-              dst_hi[lane] |= (val >> rem)
-            end
-          end
-        end
+        pack_generic(in_ptr, chunk_ptr, bit_width, T)
       end
 
       # Undelta + untranspose a single 1024-element FastLanes delta chunk in a single
-      # zero-allocation pass writing directly into `dst`.
+      # SIMD-friendly row-outer, lane-inner pass writing directly into `dst`.
+      # Uses the exact involution identity: `fl_transpose(row_base + lane) == dst_base(lane) + row`.
       def undelta_chunk(
         bases : Slice(T),
         base_offset : Int32,
@@ -208,21 +454,91 @@ module Arrow
         t : T.class,
         dst : Slice(T),
       ) : Nil forall T
-        t_bits = sizeof(T) * 8
-        lanes = CHUNK // t_bits
         b_ptr = bases.to_unsafe + base_offset
         d_ptr = deltas.to_unsafe + delta_offset
         dst_ptr = dst.to_unsafe
         fl = FL_ORDER.to_unsafe
 
-        lanes.times do |lane|
-          prev = b_ptr[lane]
-          t_bits.times do |row|
-            idx = (fl[row >> 3] << 4) + ((row & 7) << 7) + lane
-            prev = d_ptr[idx] &+ prev
-            dst_ptr[((idx & 15) << 6) + (fl[(idx >> 4) & 7] << 3) + (idx >> 7)] = prev
+        {% if T == UInt64 %}
+          prev = uninitialized StaticArray(UInt64, 16)
+          p_ptr = prev.to_unsafe
+          16.times { |lane| p_ptr[lane] = b_ptr[lane] }
+          64.times do |row|
+            row_base = (fl[row >> 3] << 4) + ((row & 7) << 7)
+            d_row = d_ptr + row_base
+            16.times do |lane|
+              v = p_ptr[lane] &+ d_row[lane]
+              p_ptr[lane] = v
+              dst_ptr[(lane << 6) + row] = v
+            end
           end
+        {% elsif T == UInt32 %}
+          prev = uninitialized StaticArray(UInt32, 32)
+          p_ptr = prev.to_unsafe
+          32.times { |lane| p_ptr[lane] = b_ptr[lane] }
+          32.times do |row|
+            row_base = (fl[row >> 3] << 4) + ((row & 7) << 7)
+            d_row = d_ptr + row_base
+            16.times do |lane|
+              v0 = p_ptr[lane] &+ d_row[lane]
+              p_ptr[lane] = v0
+              dst_ptr[(lane << 6) + row] = v0
+              v1 = p_ptr[lane + 16] &+ d_row[lane + 16]
+              p_ptr[lane + 16] = v1
+              dst_ptr[(lane << 6) + 32 + row] = v1
+            end
+          end
+        {% elsif T == UInt16 %}
+          prev = uninitialized StaticArray(UInt16, 64)
+          p_ptr = prev.to_unsafe
+          64.times { |lane| p_ptr[lane] = b_ptr[lane] }
+          16.times do |row|
+            row_base = (fl[row >> 3] << 4) + ((row & 7) << 7)
+            d_row = d_ptr + row_base
+            64.times do |lane|
+              v = p_ptr[lane] &+ d_row[lane]
+              p_ptr[lane] = v
+              dst_ptr[((lane & 15) << 6) + (fl[lane >> 4] << 3) + row] = v
+            end
+          end
+        {% else %}
+          prev = uninitialized StaticArray(UInt8, 128)
+          p_ptr = prev.to_unsafe
+          128.times { |lane| p_ptr[lane] = b_ptr[lane] }
+          8.times do |row|
+            d_row = d_ptr + (row << 7)
+            128.times do |lane|
+              v = p_ptr[lane] &+ d_row[lane]
+              p_ptr[lane] = v
+              dst_ptr[((lane & 15) << 6) + (fl[lane >> 4] << 3) + row] = v
+            end
+          end
+        {% end %}
+      end
+
+      # Fused BitUnpack (+ optional FoR `ref_val`) + Undelta + Untranspose for a single
+      # 1024-element chunk: unpacks into an L1 stack buffer via specialized NEON `unpack_chunk`
+      # and immediately runs vectorized `undelta_chunk` straight into `dst` (zero intermediate
+      # multi-MB `deltas` AlignedBuffer allocation!).
+      def unpack_and_undelta_chunk(
+        bases : Slice(T),
+        base_offset : Int32,
+        packed : Bytes,
+        chunk_byte_offset : Int32,
+        bit_width : Int32,
+        ref_val : T,
+        has_for : Bool,
+        t : T.class,
+        dst : Slice(T),
+      ) : Nil forall T
+        tmp = uninitialized StaticArray(T, 1024)
+        tmp_slice = Slice.new(tmp.to_unsafe, CHUNK)
+        if has_for
+          unpack_chunk_for(packed, chunk_byte_offset, bit_width, ref_val, T, tmp_slice)
+        else
+          unpack_chunk(packed, chunk_byte_offset, bit_width, T, tmp_slice)
         end
+        undelta_chunk(bases, base_offset, tmp_slice, 0, T, dst)
       end
 
       # Transpose + lane-wise delta encode a single 1024-element FastLanes chunk in a
@@ -235,23 +551,85 @@ module Arrow
         delta_offset : Int32,
         t : T.class,
       ) : Nil forall T
-        t_bits = sizeof(T) * 8
-        lanes = CHUNK // t_bits
         in_ptr = input.to_unsafe
         b_ptr = bases_dst.to_unsafe + base_offset
         d_ptr = deltas_dst.to_unsafe + delta_offset
         fl = FL_ORDER.to_unsafe
 
-        lanes.times do |lane|
-          prev = in_ptr[((lane & 15) << 6) + (fl[(lane >> 4) & 7] << 3) + (lane >> 7)]
-          b_ptr[lane] = prev
-          t_bits.times do |row|
-            idx = (fl[row >> 3] << 4) + ((row & 7) << 7) + lane
-            cur = in_ptr[((idx & 15) << 6) + (fl[(idx >> 4) & 7] << 3) + (idx >> 7)]
-            d_ptr[idx] = cur &- prev
-            prev = cur
+        {% if T == UInt64 %}
+          prev = uninitialized StaticArray(UInt64, 16)
+          p_ptr = prev.to_unsafe
+          16.times do |lane|
+            v0 = in_ptr[lane << 6]
+            b_ptr[lane] = v0
+            p_ptr[lane] = v0
           end
-        end
+          64.times do |row|
+            row_base = (fl[row >> 3] << 4) + ((row & 7) << 7)
+            d_row = d_ptr + row_base
+            16.times do |lane|
+              cur = in_ptr[(lane << 6) + row]
+              d_row[lane] = cur &- p_ptr[lane]
+              p_ptr[lane] = cur
+            end
+          end
+        {% elsif T == UInt32 %}
+          prev = uninitialized StaticArray(UInt32, 32)
+          p_ptr = prev.to_unsafe
+          16.times do |lane|
+            v0 = in_ptr[lane << 6]
+            b_ptr[lane] = v0
+            p_ptr[lane] = v0
+            v1 = in_ptr[(lane << 6) + 32]
+            b_ptr[lane + 16] = v1
+            p_ptr[lane + 16] = v1
+          end
+          32.times do |row|
+            row_base = (fl[row >> 3] << 4) + ((row & 7) << 7)
+            d_row = d_ptr + row_base
+            16.times do |lane|
+              c0 = in_ptr[(lane << 6) + row]
+              d_row[lane] = c0 &- p_ptr[lane]
+              p_ptr[lane] = c0
+              c1 = in_ptr[(lane << 6) + 32 + row]
+              d_row[lane + 16] = c1 &- p_ptr[lane + 16]
+              p_ptr[lane + 16] = c1
+            end
+          end
+        {% elsif T == UInt16 %}
+          prev = uninitialized StaticArray(UInt16, 64)
+          p_ptr = prev.to_unsafe
+          64.times do |lane|
+            v0 = in_ptr[((lane & 15) << 6) + (fl[lane >> 4] << 3)]
+            b_ptr[lane] = v0
+            p_ptr[lane] = v0
+          end
+          16.times do |row|
+            row_base = (fl[row >> 3] << 4) + ((row & 7) << 7)
+            d_row = d_ptr + row_base
+            64.times do |lane|
+              cur = in_ptr[((lane & 15) << 6) + (fl[lane >> 4] << 3) + row]
+              d_row[lane] = cur &- p_ptr[lane]
+              p_ptr[lane] = cur
+            end
+          end
+        {% else %}
+          prev = uninitialized StaticArray(UInt8, 128)
+          p_ptr = prev.to_unsafe
+          128.times do |lane|
+            v0 = in_ptr[((lane & 15) << 6) + (fl[lane >> 4] << 3)]
+            b_ptr[lane] = v0
+            p_ptr[lane] = v0
+          end
+          8.times do |row|
+            d_row = d_ptr + (row << 7)
+            128.times do |lane|
+              cur = in_ptr[((lane & 15) << 6) + (fl[lane >> 4] << 3) + row]
+              d_row[lane] = cur &- p_ptr[lane]
+              p_ptr[lane] = cur
+            end
+          end
+        {% end %}
       end
 
       # Transposes a validity bitmap into FastLanes 1024-bit transposed chunks.
@@ -339,10 +717,14 @@ module Arrow
         1e-18_f64, 1e-19_f64, 1e-20_f64, 1e-21_f64, 1e-22_f64, 1e-23_f64,
       ]
 
-      MAX_EXP_F64 =                          18
-      MAX_EXP_F32 =                          10
-      MAX_INT_F64 = 4_503_599_627_370_495.0_f64 # 2^52 - 1 (exact in IEEE-754 double)
-      MAX_INT_F32 =             8_388_607.0_f32 # 2^23 - 1 (exact in IEEE-754 float)
+      MAX_EXP_F64        =                          18
+      MAX_EXP_F32        =                          10
+      MAX_INT_F64        = 4_503_599_627_370_495.0_f64 # 2^52 - 1 (exact in IEEE-754 double)
+      MAX_INT_F32        =             8_388_607.0_f32 # 2^23 - 1 (exact in IEEE-754 float)
+      SWEET_F64          = 6_755_399_441_055_744.0_f64 # 2^51 + 2^52 (IEEE-754 fast round-to-nearest-even)
+      FAST_ROUND_MAX_F64 = 2_251_799_813_685_247.0_f64 # 2^51 - 1
+      SWEET_F32          =            12_582_912.0_f32 # 2^22 + 2^23
+      FAST_ROUND_MAX_F32 =             4_194_303.0_f32 # 2^22 - 1
 
       # Pure-Crystal ALP F64 encoder returning `{exp_e, exp_f, encoded_i64, patch_indices, patch_values}`
       # or `nil` if the exception rate exceeds `max_exception_ratio`.
@@ -649,61 +1031,157 @@ module Arrow
         max_exc = (len.to_f64 * max_exception_ratio).to_i32
 
         begin
-          if !has_nulls && best_f == 0
-            len.times do |idx|
-              v = ptr[idx]
-              matched = false
-              if v.finite?
-                scaled = v * fe
-                if scaled.finite? && scaled >= -MAX_INT_F64 && scaled <= MAX_INT_F64
-                  enc = scaled.round.to_i64
-                  dec = enc.to_f64 * ife
-                  if dec.unsafe_as(UInt64) == v.unsafe_as(UInt64)
-                    enc_ptr[idx] = enc
-                    first_valid_enc ||= enc
-                    matched = true
+          if !has_nulls
+            # Branchless 1024-element chunked ALP fast-round loop (LLVM NEON vectorizable!)
+            # Matches `vortex-alp`'s `SWEET = 2^51 + 2^52` round-to-nearest-even kernel.
+            chunk_start = 0
+            while chunk_start < len
+              chunk_n = Math.min(1024, len - chunk_start)
+              in_p = ptr + chunk_start
+              out_p = enc_ptr + chunk_start
+              chunk_exc = 0
+
+              if best_f == 0
+                if chunk_n == 1024
+                  1024.times do |k|
+                    v = in_p[k]
+                    scaled = v * fe
+                    safe_s = (scaled.abs <= FAST_ROUND_MAX_F64) ? scaled : 0.0_f64
+                    enc = ((safe_s + SWEET_F64) - SWEET_F64).to_i64!
+                    dec = enc.to_f64 * ife
+                    out_p[k] = enc
+                    chunk_exc &+= (dec.unsafe_as(UInt64) != v.unsafe_as(UInt64)) ? 1 : 0
+                  end
+                else
+                  k = 0
+                  while k < chunk_n
+                    v = in_p[k]
+                    scaled = v * fe
+                    safe_s = (scaled.abs <= FAST_ROUND_MAX_F64) ? scaled : 0.0_f64
+                    enc = ((safe_s + SWEET_F64) - SWEET_F64).to_i64!
+                    dec = enc.to_f64 * ife
+                    out_p[k] = enc
+                    chunk_exc &+= (dec.unsafe_as(UInt64) != v.unsafe_as(UInt64)) ? 1 : 0
+                    k += 1
+                  end
+                end
+              else
+                if chunk_n == 1024
+                  1024.times do |k|
+                    v = in_p[k]
+                    scaled = (v * fe) * iff
+                    safe_s = (scaled.abs <= FAST_ROUND_MAX_F64) ? scaled : 0.0_f64
+                    enc = ((safe_s + SWEET_F64) - SWEET_F64).to_i64!
+                    dec = (enc.to_f64 * ff) * ife
+                    out_p[k] = enc
+                    chunk_exc &+= (dec.unsafe_as(UInt64) != v.unsafe_as(UInt64)) ? 1 : 0
+                  end
+                else
+                  k = 0
+                  while k < chunk_n
+                    v = in_p[k]
+                    scaled = (v * fe) * iff
+                    safe_s = (scaled.abs <= FAST_ROUND_MAX_F64) ? scaled : 0.0_f64
+                    enc = ((safe_s + SWEET_F64) - SWEET_F64).to_i64!
+                    dec = (enc.to_f64 * ff) * ife
+                    out_p[k] = enc
+                    chunk_exc &+= (dec.unsafe_as(UInt64) != v.unsafe_as(UInt64)) ? 1 : 0
+                    k += 1
                   end
                 end
               end
-              unless matched
-                enc_ptr[idx] = 0_i64
-                patch_indices << idx.to_u32
-                patch_values << v
-                if patch_indices.size > max_exc
+
+              if chunk_exc == 0
+                first_valid_enc ||= out_p[0]
+              else
+                if patch_indices.size + chunk_exc > max_exc
                   enc_buf.release
                   return nil
                 end
+                k = 0
+                while k < chunk_n
+                  v = in_p[k]
+                  enc = out_p[k]
+                  dec = best_f == 0 ? (enc.to_f64 * ife) : ((enc.to_f64 * ff) * ife)
+                  if dec.unsafe_as(UInt64) != v.unsafe_as(UInt64)
+                    patch_indices << (chunk_start + k).to_u32
+                    patch_values << v
+                  else
+                    first_valid_enc ||= enc
+                  end
+                  k += 1
+                end
               end
+              chunk_start += chunk_n
             end
           else
-            len.times do |idx|
-              if has_nulls && col.null?(idx)
-                enc_ptr[idx] = first_valid_enc || 0_i64
-                next
-              end
-              v = ptr[idx]
-              matched = false
-              if v.finite?
-                scaled = (v * fe) * iff
-                if scaled.finite? && scaled >= -MAX_INT_F64 && scaled <= MAX_INT_F64
-                  enc = scaled.round.to_i64
+            # Nullable fast-round chunked path: encode all lanes unconditionally, then
+            # filter out exceptions at null indices and fill null slots cleanly!
+            chunk_start = 0
+            while chunk_start < len
+              chunk_n = Math.min(1024, len - chunk_start)
+              in_p = ptr + chunk_start
+              out_p = enc_ptr + chunk_start
+              chunk_exc = 0
+
+              if best_f == 0
+                k = 0
+                while k < chunk_n
+                  v = in_p[k]
+                  scaled = v * fe
+                  safe_s = (scaled.abs <= FAST_ROUND_MAX_F64) ? scaled : 0.0_f64
+                  enc = ((safe_s + SWEET_F64) - SWEET_F64).to_i64!
+                  dec = enc.to_f64 * ife
+                  out_p[k] = enc
+                  chunk_exc &+= (dec.unsafe_as(UInt64) != v.unsafe_as(UInt64)) ? 1 : 0
+                  k += 1
+                end
+              else
+                k = 0
+                while k < chunk_n
+                  v = in_p[k]
+                  scaled = (v * fe) * iff
+                  safe_s = (scaled.abs <= FAST_ROUND_MAX_F64) ? scaled : 0.0_f64
+                  enc = ((safe_s + SWEET_F64) - SWEET_F64).to_i64!
                   dec = (enc.to_f64 * ff) * ife
-                  if dec.unsafe_as(UInt64) == v.unsafe_as(UInt64)
-                    enc_ptr[idx] = enc
-                    first_valid_enc ||= enc
-                    matched = true
+                  out_p[k] = enc
+                  chunk_exc &+= (dec.unsafe_as(UInt64) != v.unsafe_as(UInt64)) ? 1 : 0
+                  k += 1
+                end
+              end
+
+              if chunk_exc > 0
+                k = 0
+                while k < chunk_n
+                  idx = chunk_start + k
+                  unless col.null?(idx)
+                    v = in_p[k]
+                    enc = out_p[k]
+                    dec = best_f == 0 ? (enc.to_f64 * ife) : ((enc.to_f64 * ff) * ife)
+                    if dec.unsafe_as(UInt64) != v.unsafe_as(UInt64)
+                      patch_indices << idx.to_u32
+                      patch_values << v
+                      if patch_indices.size > max_exc
+                        enc_buf.release
+                        return nil
+                      end
+                    else
+                      first_valid_enc ||= enc
+                    end
                   end
+                  k += 1
+                end
+              elsif first_valid_enc.nil?
+                k = 0
+                while k < chunk_n
+                  unless col.null?(chunk_start + k)
+                    first_valid_enc = out_p[k]
+                    break
+                  end
+                  k += 1
                 end
               end
-              unless matched
-                enc_ptr[idx] = 0_i64
-                patch_indices << idx.to_u32
-                patch_values << v
-                if patch_indices.size > max_exc
-                  enc_buf.release
-                  return nil
-                end
-              end
+              chunk_start += chunk_n
             end
           end
 
@@ -800,34 +1278,77 @@ module Arrow
         max_exc = (len.to_f64 * max_exception_ratio).to_i32
 
         begin
-          len.times do |idx|
-            if has_nulls && col.null?(idx)
-              enc_ptr[idx] = first_valid_enc || 0_i32
-              next
-            end
-            v = ptr[idx]
-            matched = false
-            if v.finite?
-              scaled = (v * fe) * iff
-              if scaled.finite? && scaled >= -MAX_INT_F32 && scaled <= MAX_INT_F32
-                enc = scaled.round.to_i32
+          chunk_start = 0
+          while chunk_start < len
+            chunk_n = Math.min(1024, len - chunk_start)
+            in_p = ptr + chunk_start
+            out_p = enc_ptr + chunk_start
+            chunk_exc = 0
+
+            if best_f == 0
+              k = 0
+              while k < chunk_n
+                v = in_p[k]
+                scaled = v * fe
+                safe_s = (scaled.abs <= FAST_ROUND_MAX_F32) ? scaled : 0.0_f32
+                enc = ((safe_s + SWEET_F32) - SWEET_F32).to_i32!
+                dec = enc.to_f32 * ife
+                out_p[k] = enc
+                chunk_exc &+= (dec.unsafe_as(UInt32) != v.unsafe_as(UInt32)) ? 1 : 0
+                k += 1
+              end
+            else
+              k = 0
+              while k < chunk_n
+                v = in_p[k]
+                scaled = (v * fe) * iff
+                safe_s = (scaled.abs <= FAST_ROUND_MAX_F32) ? scaled : 0.0_f32
+                enc = ((safe_s + SWEET_F32) - SWEET_F32).to_i32!
                 dec = (enc.to_f32 * ff) * ife
-                if dec.unsafe_as(UInt32) == v.unsafe_as(UInt32)
-                  enc_ptr[idx] = enc
-                  first_valid_enc ||= enc
-                  matched = true
+                out_p[k] = enc
+                chunk_exc &+= (dec.unsafe_as(UInt32) != v.unsafe_as(UInt32)) ? 1 : 0
+                k += 1
+              end
+            end
+
+            if chunk_exc == 0
+              if first_valid_enc.nil?
+                if !has_nulls
+                  first_valid_enc = out_p[0]
+                else
+                  k = 0
+                  while k < chunk_n
+                    unless col.null?(chunk_start + k)
+                      first_valid_enc = out_p[k]
+                      break
+                    end
+                    k += 1
+                  end
                 end
               end
-            end
-            unless matched
-              enc_ptr[idx] = 0_i32
-              patch_indices << idx.to_u32
-              patch_values << v
-              if patch_indices.size > max_exc
-                enc_buf.release
-                return nil
+            else
+              k = 0
+              while k < chunk_n
+                idx = chunk_start + k
+                unless has_nulls && col.null?(idx)
+                  v = in_p[k]
+                  enc = out_p[k]
+                  dec = best_f == 0 ? (enc.to_f32 * ife) : ((enc.to_f32 * ff) * ife)
+                  if dec.unsafe_as(UInt32) != v.unsafe_as(UInt32)
+                    patch_indices << idx.to_u32
+                    patch_values << v
+                    if patch_indices.size > max_exc
+                      enc_buf.release
+                      return nil
+                    end
+                  else
+                    first_valid_enc ||= enc
+                  end
+                end
+                k += 1
               end
             end
+            chunk_start += chunk_n
           end
 
           if fill = first_valid_enc
@@ -1158,36 +1679,45 @@ module Arrow
           ht_ptr = @hash_tab.to_unsafe
           st_ptr = @short_tab.to_unsafe
 
-          # Fast main loop while >= 8 bytes remain: L1 open-addressed hash probe!
+          # Fast main loop while >= 8 bytes remain: 1-probe L1-hot fast path +
+          # branchless speculative escape store (matching `fsst-rs` `compress_word`).
           fast_end = len - 8
           while pos <= fast_end
             w = (src_ptr + pos).as(UInt64*).value
             h3 = (((w & 0xFFFFFF_u64) &* HASH_MULT) >> HASH_SHIFT).to_i32
-            matched = false
-            while (icl = ht_ptr[h3].icl) != 0_u64
+            slot0 = ht_ptr[h3]
+            icl = slot0.icl
+            if icl != 0_u64
               mask = UInt64::MAX >> (icl & 63_u64)
-              if (w & mask) == ht_ptr[h3].val
+              if (w & mask) == slot0.val
                 out_p.value = ((icl >> 8) & 0xFF_u64).to_u8
                 out_p += 1
                 pos += ((icl >> 16) & 0xFF_u64).to_i32
-                matched = true
-                break
+                next
               end
+              # Rare collision chain fallback (~5% of probes)
+              matched = false
               h3 = (h3 + 1) & HASH_MASK
+              while (icl = ht_ptr[h3].icl) != 0_u64
+                mask = UInt64::MAX >> (icl & 63_u64)
+                if (w & mask) == ht_ptr[h3].val
+                  out_p.value = ((icl >> 8) & 0xFF_u64).to_u8
+                  out_p += 1
+                  pos += ((icl >> 16) & 0xFF_u64).to_i32
+                  matched = true
+                  break
+                end
+                h3 = (h3 + 1) & HASH_MASK
+              end
+              next if matched
             end
-            next if matched
+            # Branchless 1/2-byte symbol or escape store (speculatively writes literal byte at out_p[1])
             entry = st_ptr[(w & 0xFFFF_u64).to_i32]
             code = (entry & 0xFF_u16).to_u8
-            if code == ESCAPE_CODE
-              out_p[0] = ESCAPE_CODE
-              out_p[1] = (w & 0xFF_u64).to_u8
-              out_p += 2
-              pos += 1
-            else
-              out_p.value = code
-              out_p += 1
-              pos += (entry >> 8).to_i32
-            end
+            out_p[0] = code
+            out_p[1] = (w & 0xFF_u64).to_u8
+            out_p += (code == ESCAPE_CODE ? 2 : 1)
+            pos += (entry >> 8).to_i32
           end
 
           # Tail (< 8 bytes remaining)
@@ -1862,11 +2392,11 @@ module Arrow
 
         getter max_entries : Int32
 
-        @mutex = Sync::Mutex.new
+        @rwlock = Sync::RWLock.new
         @entries = {} of UInt64 => DecodeTable
         @mru_key : UInt64 = 0_u64
         @has_mru : Bool = false
-        @hits : Int64 = 0_i64
+        @hits = Atomic(Int64).new(0_i64)
         @misses : Int64 = 0_i64
         @evictions : Int64 = 0_i64
 
@@ -1875,27 +2405,27 @@ module Arrow
         end
 
         def size : Int32
-          @mutex.synchronize { @entries.size }
+          @rwlock.read { @entries.size }
         end
 
         def hits : Int64
-          @mutex.synchronize { @hits }
+          @hits.get
         end
 
         def misses : Int64
-          @mutex.synchronize { @misses }
+          @rwlock.read { @misses }
         end
 
         def evictions : Int64
-          @mutex.synchronize { @evictions }
+          @rwlock.read { @evictions }
         end
 
         def clear : Nil
-          @mutex.synchronize do
+          @rwlock.write do
             @entries.clear
             @has_mru = false
             @mru_key = 0_u64
-            @hits = 0_i64
+            @hits.set(0_i64)
             @misses = 0_i64
             @evictions = 0_i64
           end
@@ -1903,6 +2433,7 @@ module Arrow
 
         # O(1) keyed lookup (e.g. keyed by segment offset + length) validated by
         # `quick_table_tag` so overwritten files never serve stale tables.
+        # Uses a shared RWLock read fast path (zero write-lock contention across cores!).
         def get_or_prepare_by_key(cache_key : UInt64, symbols : Bytes, symbol_lengths : Bytes) : DecodeTable
           return DecodeTable.new(symbols, symbol_lengths) if @max_entries <= 0
 
@@ -1910,25 +2441,35 @@ module Arrow
           s_len = symbols.size
           l_len = symbol_lengths.size
 
-          cached = @mutex.synchronize do
+          need_promote = false
+          cached = @rwlock.read do
             if entry = @entries[cache_key]?
               if entry.matches_tag?(tag, s_len, l_len)
-                if @entries.size >= (@max_entries >> 1) && !(@has_mru && @mru_key == cache_key)
-                  @entries.delete(cache_key)
-                  @entries[cache_key] = entry
-                  @mru_key = cache_key
-                  @has_mru = true
-                end
-                @hits += 1_i64
+                need_promote = @entries.size >= (@max_entries >> 1) && !(@has_mru && @mru_key == cache_key)
+                @hits.add(1_i64)
                 next entry
               end
             end
             nil
           end
-          return cached if cached
+          if cached
+            if need_promote
+              @rwlock.write do
+                if ex = @entries[cache_key]?
+                  if ex.matches_tag?(tag, s_len, l_len)
+                    @entries.delete(cache_key)
+                    @entries[cache_key] = ex
+                    @mru_key = cache_key
+                    @has_mru = true
+                  end
+                end
+              end
+            end
+            return cached
+          end
 
           table = DecodeTable.new(symbols, symbol_lengths, hash_lo: cache_key, hash_hi: tag, quick_tag: tag)
-          @mutex.synchronize do
+          @rwlock.write do
             @misses += 1_i64
             if existing = @entries[cache_key]?
               if existing.matches_tag?(tag, s_len, l_len)
@@ -1961,25 +2502,35 @@ module Arrow
           s_len = symbols.size
           l_len = symbol_lengths.size
 
-          cached = @mutex.synchronize do
+          need_promote = false
+          cached = @rwlock.read do
             if entry = @entries[h_lo]?
               if entry.matches_hash?(h_lo, h_hi, s_len, l_len)
-                unless @has_mru && @mru_key == h_lo
-                  @entries.delete(h_lo)
-                  @entries[h_lo] = entry
-                  @mru_key = h_lo
-                  @has_mru = true
-                end
-                @hits += 1_i64
+                need_promote = @entries.size >= (@max_entries >> 1) && !(@has_mru && @mru_key == h_lo)
+                @hits.add(1_i64)
                 next entry
               end
             end
             nil
           end
-          return cached if cached
+          if cached
+            if need_promote
+              @rwlock.write do
+                if ex = @entries[h_lo]?
+                  if ex.matches_hash?(h_lo, h_hi, s_len, l_len)
+                    @entries.delete(h_lo)
+                    @entries[h_lo] = ex
+                    @mru_key = h_lo
+                    @has_mru = true
+                  end
+                end
+              end
+            end
+            return cached
+          end
 
           table = DecodeTable.new(symbols, symbol_lengths, hash_lo: h_lo, hash_hi: h_hi)
-          @mutex.synchronize do
+          @rwlock.write do
             @misses += 1_i64
             if existing = @entries[h_lo]?
               if existing.matches_hash?(h_lo, h_hi, s_len, l_len)
@@ -2093,14 +2644,15 @@ module Arrow
         out_p = dst_ptr
         out_end = dst_ptr + expected_len
 
-        # 4-symbol SWAR escape-free fast loop: checks 4 code bytes for 0xFF in 2 ALU ops
-        # and emits 4 symbols (~16-24 bytes) per branch with zero per-byte escape checks.
+        # 4-symbol SWAR fast loop with exact first-escape-position jump:
+        # avoids re-scanning the same escape byte up to 3x!
         fast_pend = pend - 4
         fast_oend = out_end - 32
         while p <= fast_pend && out_p <= fast_oend
           w = p.as(UInt32*).value
           inv = ~w
-          if ((inv &- 0x0101_0101_u32) & ~inv & 0x8080_8080_u32) == 0_u32
+          esc_mask = (inv &- 0x0101_0101_u32) & ~inv & 0x8080_8080_u32
+          if esc_mask == 0_u32
             c0 = (w & 0xFF_u32)
             out_p.as(UInt64*).value = sym_u64[c0]
             out_p += sym_lens[c0]
@@ -2115,17 +2667,40 @@ module Arrow
             out_p += sym_lens[c3]
             p += 4
           else
-            code = p.value
-            if code != ESCAPE_CODE
-              out_p.as(UInt64*).value = sym_u64[code]
-              out_p += sym_lens[code]
-              p += 1
-            else
-              p += 1
-              break if p >= pend
-              out_p.value = p.value
+            first_esc = (esc_mask.trailing_zeros_count >> 3).to_i32
+            case first_esc
+            when 0
+              out_p.value = ((w >> 8) & 0xFF_u32).to_u8
               out_p += 1
-              p += 1
+              p += 2
+            when 1
+              c0 = (w & 0xFF_u32)
+              out_p.as(UInt64*).value = sym_u64[c0]
+              out_p += sym_lens[c0]
+              out_p.value = ((w >> 16) & 0xFF_u32).to_u8
+              out_p += 1
+              p += 3
+            when 2
+              c0 = (w & 0xFF_u32)
+              out_p.as(UInt64*).value = sym_u64[c0]
+              out_p += sym_lens[c0]
+              c1 = ((w >> 8) & 0xFF_u32)
+              out_p.as(UInt64*).value = sym_u64[c1]
+              out_p += sym_lens[c1]
+              out_p.value = (w >> 24).to_u8
+              out_p += 1
+              p += 4
+            else # 3
+              c0 = (w & 0xFF_u32)
+              out_p.as(UInt64*).value = sym_u64[c0]
+              out_p += sym_lens[c0]
+              c1 = ((w >> 8) & 0xFF_u32)
+              out_p.as(UInt64*).value = sym_u64[c1]
+              out_p += sym_lens[c1]
+              c2 = ((w >> 16) & 0xFF_u32)
+              out_p.as(UInt64*).value = sym_u64[c2]
+              out_p += sym_lens[c2]
+              p += 3
             end
           end
         end
@@ -2148,11 +2723,13 @@ module Arrow
         out_len > expected_len ? expected_len : out_len
       end
 
-      # Full-string 8-symbol + 4-symbol SWAR FSST decompressor.
-      # SAFETY: caller MUST ensure `dst_ptr` has at least `expected_len + 64` writable bytes
-      # so the 8-symbol SWAR loop (up to 8 * 8 = 64 bytes) can run all the way to `out_end`.
+      # Bulk 8-symbol SWAR FSST decompressor with exact `first_escape_pos` jump and
+      # 4-literal all-escape fast path (matching `fsst-rs` `decompress_into`).
+      # Returns exact number of bytes written (may slightly exceed `expected_len` only on
+      # malformed input, bounded by `+64` tail padding).
+      # SAFETY: caller MUST ensure `dst_ptr` has at least `expected_len + 64` writable bytes.
       @[AlwaysInline]
-      def decompress_into_padded64(
+      def decompress_bulk_padded64(
         sym_u64 : Pointer(UInt64),
         sym_lens : Pointer(UInt8),
         src_ptr : Pointer(UInt8),
@@ -2169,7 +2746,8 @@ module Arrow
         while p <= fast8_pend && out_p < out_end
           w = p.as(UInt64*).value
           inv = ~w
-          if ((inv &- 0x0101_0101_0101_0101_u64) & ~inv & 0x8080_8080_8080_8080_u64) == 0_u64
+          esc_mask = (inv &- 0x0101_0101_0101_0101_u64) & ~inv & 0x8080_8080_8080_8080_u64
+          if esc_mask == 0_u64
             c0 = (w & 0xFF_u64)
             out_p.as(UInt64*).value = sym_u64[c0]
             out_p += sym_lens[c0]
@@ -2195,52 +2773,132 @@ module Arrow
             out_p.as(UInt64*).value = sym_u64[c7]
             out_p += sym_lens[c7]
             p += 8
+          elsif (w & 0x00FF_00FF_00FF_00FF_u64) == 0x00FF_00FF_00FF_00FF_u64
+            # 4 consecutive escaped literal bytes in a single 8-byte word
+            out_p[0] = ((w >> 8) & 0xFF_u64).to_u8
+            out_p[1] = ((w >> 24) & 0xFF_u64).to_u8
+            out_p[2] = ((w >> 40) & 0xFF_u64).to_u8
+            out_p[3] = (w >> 56).to_u8
+            out_p += 4
+            p += 8
           else
-            code = p.value
-            if code != ESCAPE_CODE
-              out_p.as(UInt64*).value = sym_u64[code]
-              out_p += sym_lens[code]
-              p += 1
-            else
-              p += 1
-              break if p >= pend
-              out_p.value = p.value
+            # Jump directly past the first escape byte + its literal in one step!
+            first_esc = (esc_mask.trailing_zeros_count >> 3).to_i32
+            case first_esc
+            when 0
+              out_p.value = ((w >> 8) & 0xFF_u64).to_u8
               out_p += 1
-              p += 1
-            end
-          end
-        end
-
-        fast4_pend = pend - 4
-        while p <= fast4_pend && out_p < out_end
-          w = p.as(UInt32*).value
-          inv = ~w
-          if ((inv &- 0x0101_0101_u32) & ~inv & 0x8080_8080_u32) == 0_u32
-            c0 = (w & 0xFF_u32)
-            out_p.as(UInt64*).value = sym_u64[c0]
-            out_p += sym_lens[c0]
-            c1 = ((w >> 8) & 0xFF_u32)
-            out_p.as(UInt64*).value = sym_u64[c1]
-            out_p += sym_lens[c1]
-            c2 = ((w >> 16) & 0xFF_u32)
-            out_p.as(UInt64*).value = sym_u64[c2]
-            out_p += sym_lens[c2]
-            c3 = (w >> 24)
-            out_p.as(UInt64*).value = sym_u64[c3]
-            out_p += sym_lens[c3]
-            p += 4
-          else
-            code = p.value
-            if code != ESCAPE_CODE
-              out_p.as(UInt64*).value = sym_u64[code]
-              out_p += sym_lens[code]
-              p += 1
-            else
-              p += 1
-              break if p >= pend
-              out_p.value = p.value
+              p += 2
+            when 1
+              c0 = (w & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c0]
+              out_p += sym_lens[c0]
+              out_p.value = ((w >> 16) & 0xFF_u64).to_u8
               out_p += 1
-              p += 1
+              p += 3
+            when 2
+              c0 = (w & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c0]
+              out_p += sym_lens[c0]
+              c1 = ((w >> 8) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c1]
+              out_p += sym_lens[c1]
+              out_p.value = ((w >> 24) & 0xFF_u64).to_u8
+              out_p += 1
+              p += 4
+            when 3
+              c0 = (w & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c0]
+              out_p += sym_lens[c0]
+              c1 = ((w >> 8) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c1]
+              out_p += sym_lens[c1]
+              c2 = ((w >> 16) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c2]
+              out_p += sym_lens[c2]
+              out_p.value = ((w >> 32) & 0xFF_u64).to_u8
+              out_p += 1
+              p += 5
+            when 4
+              c0 = (w & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c0]
+              out_p += sym_lens[c0]
+              c1 = ((w >> 8) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c1]
+              out_p += sym_lens[c1]
+              c2 = ((w >> 16) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c2]
+              out_p += sym_lens[c2]
+              c3 = ((w >> 24) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c3]
+              out_p += sym_lens[c3]
+              out_p.value = ((w >> 40) & 0xFF_u64).to_u8
+              out_p += 1
+              p += 6
+            when 5
+              c0 = (w & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c0]
+              out_p += sym_lens[c0]
+              c1 = ((w >> 8) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c1]
+              out_p += sym_lens[c1]
+              c2 = ((w >> 16) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c2]
+              out_p += sym_lens[c2]
+              c3 = ((w >> 24) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c3]
+              out_p += sym_lens[c3]
+              c4 = ((w >> 32) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c4]
+              out_p += sym_lens[c4]
+              out_p.value = ((w >> 48) & 0xFF_u64).to_u8
+              out_p += 1
+              p += 7
+            when 6
+              c0 = (w & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c0]
+              out_p += sym_lens[c0]
+              c1 = ((w >> 8) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c1]
+              out_p += sym_lens[c1]
+              c2 = ((w >> 16) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c2]
+              out_p += sym_lens[c2]
+              c3 = ((w >> 24) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c3]
+              out_p += sym_lens[c3]
+              c4 = ((w >> 32) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c4]
+              out_p += sym_lens[c4]
+              c5 = ((w >> 40) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c5]
+              out_p += sym_lens[c5]
+              out_p.value = (w >> 56).to_u8
+              out_p += 1
+              p += 8
+            else # 7: emit 7 non-escape symbols, leave 0xFF at p[0] for next iter/tail
+              c0 = (w & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c0]
+              out_p += sym_lens[c0]
+              c1 = ((w >> 8) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c1]
+              out_p += sym_lens[c1]
+              c2 = ((w >> 16) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c2]
+              out_p += sym_lens[c2]
+              c3 = ((w >> 24) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c3]
+              out_p += sym_lens[c3]
+              c4 = ((w >> 32) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c4]
+              out_p += sym_lens[c4]
+              c5 = ((w >> 40) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c5]
+              out_p += sym_lens[c5]
+              c6 = ((w >> 48) & 0xFF_u64)
+              out_p.as(UInt64*).value = sym_u64[c6]
+              out_p += sym_lens[c6]
+              p += 7
             end
           end
         end
@@ -2259,7 +2917,21 @@ module Arrow
             p += 1
           end
         end
-        out_len = (out_p - dst_ptr).to_i32
+        (out_p - dst_ptr).to_i32
+      end
+
+      # Full-string 8-symbol SWAR FSST decompressor.
+      # SAFETY: caller MUST ensure `dst_ptr` has at least `expected_len + 64` writable bytes.
+      @[AlwaysInline]
+      def decompress_into_padded64(
+        sym_u64 : Pointer(UInt64),
+        sym_lens : Pointer(UInt8),
+        src_ptr : Pointer(UInt8),
+        src_len : Int32,
+        dst_ptr : Pointer(UInt8),
+        expected_len : Int32,
+      ) : Int32
+        out_len = decompress_bulk_padded64(sym_u64, sym_lens, src_ptr, src_len, dst_ptr, expected_len)
         out_len > expected_len ? expected_len : out_len
       end
 

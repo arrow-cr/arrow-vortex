@@ -340,6 +340,7 @@ module Arrow
         fsst_cache_key : UInt64? = nil,
         start_row : Int32 = 0,
         slice_len : Int32? = nil,
+        execution_context : Fiber::ExecutionContext? = nil,
       ) : Arrow::ColumnArray
         root, buffers = ArraySegmentCodec.unpack(segment, inline_array_tree)
         eff_start = start_row
@@ -363,12 +364,13 @@ module Arrow
                pool,
                preserve_dictionary: preserve_dictionary,
                fsst_cache_key: fsst_cache_key,
+               execution_context: execution_context,
              )
             return fast
           end
           # Fallback: prefix-decode up to eff_start + eff_len (or full decode) then slice
           full = if eff_start + eff_len < row_count
-                   try_decode_node_slice(root, dtype, row_count, 0, eff_start + eff_len, registry, buffers, pool, preserve_dictionary: preserve_dictionary, fsst_cache_key: fsst_cache_key) ||
+                   try_decode_node_slice(root, dtype, row_count, 0, eff_start + eff_len, registry, buffers, pool, preserve_dictionary: preserve_dictionary, fsst_cache_key: fsst_cache_key, execution_context: execution_context) ||
                      decode_node(root, dtype, row_count, registry, buffers, pool)
                  else
                    decode_node(root, dtype, row_count, registry, buffers, pool)
@@ -384,9 +386,9 @@ module Arrow
         if preserve_dictionary && registry.resolve(root.encoding_idx) == ENC_DICT && dtype.storage_dtype.tag.utf8?
           return decode_dict(root.metadata, root.children, dtype, row_count, registry, buffers, pool, preserve_dictionary: true)
         end
-        if fsst_cache_key && registry.resolve(root.encoding_idx) == ENC_FSST
+        if registry.resolve(root.encoding_idx) == ENC_FSST
           node_bufs = root.buffers.map { |bi| buffers[bi.to_i32] }
-          return decode_fsst(root.metadata, root.children, node_bufs, dtype, row_count, registry, buffers, pool, fsst_cache_key: fsst_cache_key)
+          return decode_fsst(root.metadata, root.children, node_bufs, dtype, row_count, registry, buffers, pool, fsst_cache_key: fsst_cache_key, execution_context: execution_context)
         end
         decode_node(root, dtype, row_count, registry, buffers, pool)
       end
@@ -908,6 +910,7 @@ module Arrow
         pool : Arrow::MemoryPool,
         preserve_dictionary : Bool = false,
         fsst_cache_key : UInt64? = nil,
+        execution_context : Fiber::ExecutionContext? = nil,
       ) : Arrow::ColumnArray?
         return build_empty_array(dtype, pool) if slice_len <= 0
         enc_id = registry.resolve(node.encoding_idx)
@@ -919,7 +922,7 @@ module Arrow
         when ENC_NULL
           decode_null(dtype, slice_len, pool)
         when ENC_EXT
-          inner = try_decode_node_slice(node.children[0], dtype.storage_dtype, row_count, start_row, slice_len, registry, all_buffers, pool, preserve_dictionary: preserve_dictionary, fsst_cache_key: fsst_cache_key)
+          inner = try_decode_node_slice(node.children[0], dtype.storage_dtype, row_count, start_row, slice_len, registry, all_buffers, pool, preserve_dictionary: preserve_dictionary, fsst_cache_key: fsst_cache_key, execution_context: execution_context)
           inner ? rewrap_data_type(inner, dtype.to_data_type) : nil
         when ENC_SEQUENCE
           decode_sequence_slice(node.metadata, dtype, start_row, slice_len, pool)
@@ -928,7 +931,7 @@ module Arrow
         when ENC_VARBINVIEW
           decode_varbinview(node.children, node_bufs, dtype, row_count, registry, all_buffers, pool, start_row: start_row, slice_len: slice_len)
         when ENC_FSST
-          decode_fsst(node.metadata, node.children, node_bufs, dtype, row_count, registry, all_buffers, pool, start_row: start_row, slice_len: slice_len, fsst_cache_key: fsst_cache_key)
+          decode_fsst(node.metadata, node.children, node_bufs, dtype, row_count, registry, all_buffers, pool, start_row: start_row, slice_len: slice_len, fsst_cache_key: fsst_cache_key, execution_context: execution_context)
         when ENC_FL_BITPACKED
           decode_fl_bitpacked_slice(node.metadata, node.children, node_bufs, dtype, row_count, start_row, slice_len, registry, all_buffers, pool)
         when ENC_FL_FOR
@@ -1519,40 +1522,80 @@ module Arrow
         bases_len = num_chunks * lanes
 
         ptr = col.values_ptr
-        # Fill-forward nulls and pad trailing elements with last valid value
-        first_valid = UT.zero
-        len.times do |i|
-          unless col.null?(i)
-            first_valid = reinterpret_to_unsigned(ptr[i], UT)
-            break
-          end
+        has_nulls = col.null_count > 0
+
+        bases_buf = Arrow::AlignedBuffer.allocate(bases_len.to_i64 * sizeof(T), pool: pool, zero: false)
+        deltas_buf = begin
+          Arrow::AlignedBuffer.allocate(padded_len.to_i64 * sizeof(T), pool: pool, zero: false)
+        rescue ex
+          bases_buf.release
+          raise ex
         end
 
-        filled_buf = Arrow::AlignedBuffer.allocate(padded_len.to_i64 * sizeof(T), pool: pool, zero: false)
-        bases_buf = Arrow::AlignedBuffer.allocate(bases_len.to_i64 * sizeof(T), pool: pool, zero: false)
-        deltas_buf = Arrow::AlignedBuffer.allocate(padded_len.to_i64 * sizeof(T), pool: pool, zero: false)
         begin
-          filled = Slice.new(filled_buf.as_ptr(UT), padded_len)
-          last_v = first_valid
-          len.times do |i|
-            if col.null?(i)
-              filled[i] = last_v
-            else
-              last_v = reinterpret_to_unsigned(ptr[i], UT)
-              filled[i] = last_v
-            end
-          end
-          (len...padded_len).each { |i| filled[i] = last_v }
-
           bases_slice = Slice.new(bases_buf.as_ptr(UT), bases_len)
           deltas_slice = Slice.new(deltas_buf.as_ptr(UT), padded_len)
 
-          num_chunks.times do |c|
-            chunk_in = filled[c * FastLanes::CHUNK, FastLanes::CHUNK]
-            FastLanes.delta_chunk(chunk_in, bases_slice, c * lanes, deltas_slice, c * FastLanes::CHUNK, UT)
+          if !has_nulls
+            # Zero-copy fast path: read full 1024-element chunks straight from `col.values_ptr`
+            # without allocating or copying an intermediate `filled_buf`!
+            in_u_ptr = ptr.as(Pointer(UT))
+            full_chunks = len // FastLanes::CHUNK
+            full_chunks.times do |c|
+              chunk_in = Slice.new(in_u_ptr + c * FastLanes::CHUNK, FastLanes::CHUNK)
+              FastLanes.delta_chunk(chunk_in, bases_slice, c * lanes, deltas_slice, c * FastLanes::CHUNK, UT)
+            end
+            if full_chunks < num_chunks
+              tail_tmp = uninitialized StaticArray(UT, 1024)
+              tail_ptr = tail_tmp.to_unsafe
+              base_i = full_chunks * FastLanes::CHUNK
+              rem = len - base_i
+              Arrow::AlignedLibC.memcpy(tail_ptr.as(Void*), (in_u_ptr + base_i).as(Void*), (rem * sizeof(UT)).to_u64) if rem > 0
+              last_v = rem > 0 ? tail_ptr[rem - 1] : UT.zero
+              k = rem
+              while k < FastLanes::CHUNK
+                tail_ptr[k] = last_v
+                k += 1
+              end
+              FastLanes.delta_chunk(Slice.new(tail_ptr, FastLanes::CHUNK), bases_slice, full_chunks * lanes, deltas_slice, full_chunks * FastLanes::CHUNK, UT)
+            end
+          else
+            first_valid = UT.zero
+            len.times do |i|
+              unless col.null?(i)
+                first_valid = reinterpret_to_unsigned(ptr[i], UT)
+                break
+              end
+            end
+            chunk_tmp = uninitialized StaticArray(UT, 1024)
+            tmp_ptr = chunk_tmp.to_unsafe
+            tmp_slice = Slice.new(tmp_ptr, FastLanes::CHUNK)
+            last_v = first_valid
+            num_chunks.times do |c|
+              base_i = c * FastLanes::CHUNK
+              rem = Math.min(FastLanes::CHUNK, len - base_i)
+              k = 0
+              while k < rem
+                idx = base_i + k
+                if col.null?(idx)
+                  tmp_ptr[k] = last_v
+                else
+                  last_v = reinterpret_to_unsigned(ptr[idx], UT)
+                  tmp_ptr[k] = last_v
+                end
+                k += 1
+              end
+              while k < FastLanes::CHUNK
+                tmp_ptr[k] = last_v
+                k += 1
+              end
+              FastLanes.delta_chunk(tmp_slice, bases_slice, c * lanes, deltas_slice, c * FastLanes::CHUNK, UT)
+            end
           end
-        ensure
-          filled_buf.release
+        rescue ex
+          bases_buf.release
+          deltas_buf.release
+          raise ex
         end
 
         transposed_val = if cv = col.validity
@@ -1572,7 +1615,8 @@ module Arrow
                           (!strategy.canonical? ? try_encode_for_fastlanes(deltas_col, t, ut, ptype, dtype, registry, buffers, preserve_null_slots: true) : nil) ||
                             encode_primitive(deltas_col, t, ptype, registry, buffers)
                         else
-                          encode_node(deltas_col, dtype, registry, buffers, strategy, depth + 1, pool)
+                          (!strategy.canonical? ? try_encode_for_fastlanes(deltas_col, t, ut, ptype, dtype, registry, buffers) : nil) ||
+                            encode_node(deltas_col, dtype, registry, buffers, strategy, depth + 1, pool)
                         end
           mw = Proto::Writer.new
           mw.write_u64(1, padded_len.to_u64)
@@ -2024,25 +2068,33 @@ module Arrow
         level : Int32 = 3,
       ) : ArrayNode
         len = col.length
-        raw_io = IO::Memory.new
+        raw : Bytes
         case col
         when Arrow::Utf8ViewArray
+          raw_io = IO::Memory.new(Math.max(64, len * 16))
           len.times do |i|
             next if col.null?(i)
             s = col.raw_bytes(i)
             raw_io.write_bytes(s.size.to_u32, IO::ByteFormat::LittleEndian)
             raw_io.write(s) unless s.empty?
           end
+          raw = raw_io.to_slice
         else
           bw = dtype.storage_dtype.ptype.not_nil!.byte_width
           src_ptr = raw_prim_ptr(col)
-          len.times do |i|
-            next if col.null?(i)
-            raw_io.write(Slice.new(src_ptr + i * bw, bw))
+          if col.null_count == 0
+            # Zero-copy direct compression from primitive AlignedBuffer!
+            raw = len > 0 ? Bytes.new(src_ptr, len * bw) : Bytes.empty
+          else
+            raw_io = IO::Memory.new(Math.max(64, (len - col.null_count) * bw))
+            len.times do |i|
+              next if col.null?(i)
+              raw_io.write(Slice.new(src_ptr + i * bw, bw))
+            end
+            raw = raw_io.to_slice
           end
         end
 
-        raw = raw_io.to_slice
         comp = raw.empty? ? Bytes.empty : ZstdCodec.compress(raw, level: level)
         bi = add_buffer(buffers, comp, 0_u8)
 
@@ -2142,13 +2194,14 @@ module Arrow
         ptr = col.values_ptr
         max_runs = strategy.compact? ? (len * 2 // 3) : (len // 3)
         # Fast 128-element prefix probe to reject random/high-cardinality arrays in nanoseconds
+        probe_runs = 1
         if len >= 256
-          probe_runs = 1
           p_prev = ptr[0]
           {% if T == Float32 || T == Float64 %}
             return nil if p_prev.nan?
           {% end %}
-          (1...128).each do |i|
+          i = 1
+          while i < 128
             v = ptr[i]
             {% if T == Float32 || T == Float64 %}
               return nil if v.nan?
@@ -2157,49 +2210,101 @@ module Arrow
               probe_runs += 1
               p_prev = v
             end
+            i += 1
           end
           return nil if probe_runs > (strategy.compact? ? 104 : 64)
         end
 
-        runs = 1
-        prev = ptr[0]
-        {% if T == Float32 || T == Float64 %}
-          return nil if prev.nan?
-        {% end %}
-        (1...len).each do |i|
-          v = ptr[i]
-          {% if T == Float32 || T == Float64 %}
-            return nil if v.nan?
-          {% end %}
-          unless bits_eq?(v, prev)
-            runs += 1
-            return nil if runs > max_runs
-            prev = v
-          end
-        end
-
-        ends_buf = Arrow::AlignedBuffer.allocate(runs.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+        # Single-pass run-end scan directly into growable pool-backed AlignedBuffers!
+        est_runs = len >= 256 ? Math.max(64, Math.min(max_runs, ((probe_runs.to_i64 * len.to_i64) // 128_i64 + 64_i64).to_i32 * 2)) : Math.max(16, max_runs)
+        cap = Math.min(max_runs + 1, Math.max(64, est_runs))
+        ends_buf = Arrow::AlignedBuffer.allocate(cap.to_i64 * sizeof(UInt32), pool: pool, zero: false)
         vals_buf = begin
-          Arrow::AlignedBuffer.allocate(runs.to_i64 * sizeof(T), pool: pool, zero: false)
+          Arrow::AlignedBuffer.allocate(cap.to_i64 * sizeof(T), pool: pool, zero: false)
         rescue ex
           ends_buf.release
           raise ex
         end
+
         ends_ptr = ends_buf.as_ptr(UInt32)
         vals_ptr = vals_buf.as_ptr(T)
-        out_idx = 0
-        cur = ptr[0]
-        (1...len).each do |i|
-          v = ptr[i]
-          unless bits_eq?(v, cur)
-            ends_ptr[out_idx] = i.to_u32
-            vals_ptr[out_idx] = cur
-            out_idx += 1
-            cur = v
+        runs = 0
+        aborted = false
+
+        begin
+          cur = ptr[0]
+          {% if T == Float32 || T == Float64 %}
+            if cur.nan?
+              ends_buf.release
+              vals_buf.release
+              return nil
+            end
+          {% end %}
+          i = 1
+          while i < len
+            v = ptr[i]
+            {% if T == Float32 || T == Float64 %}
+              if v.nan?
+                aborted = true
+                break
+              end
+            {% end %}
+            unless bits_eq?(v, cur)
+              if runs + 1 >= max_runs
+                aborted = true
+                break
+              end
+              if runs >= cap
+                new_cap = Math.min(max_runs + 1, cap * 2)
+                new_eb = Arrow::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+                Arrow::AlignedLibC.memcpy(new_eb.data_ptr.as(Void*), ends_ptr.as(Void*), (runs.to_i64 * sizeof(UInt32)).to_u64)
+                ends_buf.release
+                ends_buf = new_eb
+                ends_ptr = new_eb.as_ptr(UInt32)
+
+                new_vb = Arrow::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(T), pool: pool, zero: false)
+                Arrow::AlignedLibC.memcpy(new_vb.data_ptr.as(Void*), vals_ptr.as(Void*), (runs.to_i64 * sizeof(T)).to_u64)
+                vals_buf.release
+                vals_buf = new_vb
+                vals_ptr = new_vb.as_ptr(T)
+                cap = new_cap
+              end
+              ends_ptr[runs] = i.to_u32
+              vals_ptr[runs] = cur
+              runs += 1
+              cur = v
+            end
+            i += 1
           end
+
+          if aborted
+            ends_buf.release
+            vals_buf.release
+            return nil
+          end
+
+          if runs >= cap
+            new_cap = runs + 1
+            new_eb = Arrow::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+            Arrow::AlignedLibC.memcpy(new_eb.data_ptr.as(Void*), ends_ptr.as(Void*), (runs.to_i64 * sizeof(UInt32)).to_u64)
+            ends_buf.release
+            ends_buf = new_eb
+            ends_ptr = new_eb.as_ptr(UInt32)
+
+            new_vb = Arrow::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(T), pool: pool, zero: false)
+            Arrow::AlignedLibC.memcpy(new_vb.data_ptr.as(Void*), vals_ptr.as(Void*), (runs.to_i64 * sizeof(T)).to_u64)
+            vals_buf.release
+            vals_buf = new_vb
+            vals_ptr = new_vb.as_ptr(T)
+          end
+          ends_ptr[runs] = len.to_u32
+          vals_ptr[runs] = cur
+          runs += 1
+        rescue ex
+          ends_buf.release
+          vals_buf.release
+          raise ex
         end
-        ends_ptr[out_idx] = len.to_u32
-        vals_ptr[out_idx] = cur
 
         ends_col = Arrow::UInt32Array.new(ends_buf, runs)
         vals_col = Arrow::PrimitiveArray(T).new(vals_buf, runs, nil, col.data_type)
@@ -2525,7 +2630,8 @@ module Arrow
         grow_at = (cap * 7) // 10
         uviews_cap = Math.max(16, Math.min(max_unique, 256))
 
-        codes_buf : Arrow::AlignedBuffer? = Arrow::AlignedBuffer.allocate(len.to_i64 * 4_i64, pool: pool, zero: true)
+        has_nulls = col.null_count > 0
+        codes_buf : Arrow::AlignedBuffer? = Arrow::AlignedBuffer.allocate(len.to_i64 * 4_i64, pool: pool, zero: has_nulls)
         slots_buf : Arrow::AlignedBuffer? = nil
         uviews_buf : Arrow::AlignedBuffer? = nil
         codes_col : Arrow::UInt32Array? = nil
@@ -2542,7 +2648,6 @@ module Arrow
           views_ptr = col.views_ptr
           data_bufs = col.data_buffers
           data_bufs_ptr = data_bufs.to_unsafe
-          has_nulls = col.null_count > 0
           validity = has_nulls ? col.validity : nil
 
           unique_count = 0
@@ -2557,12 +2662,16 @@ module Arrow
 
             v_ptr = views_ptr + i
             slen = v_ptr.value.length
-            sptr = if slen <= Arrow::StringView::INLINE_MAX_LEN
-                     v_ptr.as(Pointer(UInt8)) + 4
-                   else
-                     data_bufs_ptr[v_ptr.value.buffer_index].data_ptr + v_ptr.value.buffer_offset
-                   end
-            h = fast_hash_bytes(sptr, slen)
+            h = if slen <= Arrow::StringView::INLINE_MAX_LEN
+                  # Inline 16-byte StringView: hash both UInt64 words directly in 2 ops!
+                  w0 = v_ptr.as(Pointer(UInt64))[0]
+                  w1 = v_ptr.as(Pointer(UInt64))[1]
+                  hh = (w0 ^ (w1 &* 0x9e3779b97f4a7c15_u64)) &* 0xbf58476d1ce4e5b9_u64
+                  hh ^ (hh >> 31)
+                else
+                  sptr_o = data_bufs_ptr[v_ptr.value.buffer_index].data_ptr + v_ptr.value.buffer_offset
+                  fast_hash_bytes(sptr_o, slen)
+                end
 
             slot = (h & mask.to_u64).to_i32
             loop do
@@ -2626,13 +2735,14 @@ module Arrow
                 matched = if slen == 0
                             true
                           elsif slen <= Arrow::StringView::INLINE_MAX_LEN
-                            eptr = ev_ptr.as(Pointer(UInt8)) + 4
-                            bytes_equal_fast?(sptr, eptr, slen)
+                            v_ptr.as(Pointer(UInt64))[0] == ev_ptr.as(Pointer(UInt64))[0] &&
+                              v_ptr.as(Pointer(UInt64))[1] == ev_ptr.as(Pointer(UInt64))[1]
                           else
                             ev_ptr.value.prefix == v_ptr.value.prefix &&
                               begin
+                                sptr_o = data_bufs_ptr[v_ptr.value.buffer_index].data_ptr + v_ptr.value.buffer_offset
                                 eptr = data_bufs_ptr[ev_ptr.value.buffer_index].data_ptr + ev_ptr.value.buffer_offset
-                                bytes_equal_fast?(sptr, eptr, slen)
+                                bytes_equal_fast?(sptr_o, eptr, slen)
                               end
                           end
                 if matched
@@ -4137,6 +4247,15 @@ module Arrow
         end
         codes_null = is_nullable_codes.nil? ? dtype.nullable? : is_nullable_codes
         codes_dt = DType.primitive(codes_ptype, codes_null)
+
+        # Fused FastLanes BitPacked codes + Utf8View gather fast path (zero intermediate codes buffer!)
+        if !preserve_dictionary && dtype.storage_dtype.tag.utf8? && !codes_null &&
+           registry.resolve(children[0].encoding_idx) == ENC_FL_BITPACKED
+          if fused = try_decode_dict_utf8_fused_bp(children[0], children[1], codes_ptype, values_len, dtype, start_row, out_len, registry, all_buffers, pool)
+            return fused
+          end
+        end
+
         codes = if start_row > 0 || out_len < len
                   if fast = try_decode_node_slice(children[0], codes_dt, len, start_row, out_len, registry, all_buffers, pool)
                     fast
@@ -4287,15 +4406,165 @@ module Arrow
         end
       end
 
+      # Fused FastLanes BitPacked codes -> 16-byte StringView gather in L1 cache
+      # (zero intermediate `codes` AlignedBuffer allocation!).
+      private def try_decode_dict_utf8_fused_bp(
+        codes_node : ArrayNode,
+        vals_node : ArrayNode,
+        codes_pt : PType,
+        values_len : Int32,
+        dtype : DType,
+        start_row : Int32,
+        out_len : Int32,
+        registry : EncodingRegistry,
+        all_buffers : Array(Bytes),
+        pool : Arrow::MemoryPool,
+      ) : Arrow::Utf8ViewArray?
+        return nil unless codes_pt.u8? || codes_pt.u16? || codes_pt.u32?
+        bit_width = 0
+        offset = 0
+        patches : PatchesMeta? = nil
+        r = Proto::Reader.new(codes_node.metadata)
+        r.each_field do |f, w|
+          case f
+          when 1 then bit_width = r.read_varint.to_i32
+          when 2 then offset = r.read_varint.to_i32
+          when 3 then patches = PatchesMeta.from_proto(r.read_bytes)
+          else        r.skip(w)
+          end
+        end
+        return nil if (patches && patches.len > 0_u64) || !codes_node.children.empty?
+
+        vals_raw = decode_node(vals_node, dtype, values_len, registry, all_buffers, pool)
+        unless vals_raw.is_a?(Arrow::Utf8ViewArray) && vals_raw.null_count == 0
+          vals_raw.release
+          return nil
+        end
+
+        out_views = Arrow::AlignedBuffer.allocate(out_len.to_i64 * sizeof(Arrow::StringView), pool: pool, zero: false)
+        begin
+          out128 = out_views.data_ptr.as(Pointer(UInt128))
+          val128 = vals_raw.views_ptr.as(Pointer(UInt128))
+          packed = codes_node.buffers.empty? ? Bytes.empty : all_buffers[codes_node.buffers[0].to_i32]
+          eff_off = offset + start_row
+
+          if out_len > 0
+            if bit_width == 0
+              v0 = val128[0]
+              out_len.times { |i| out128[i] = v0 }
+            else
+              chunk_bytes = 128 * bit_width
+              first_chunk = eff_off >> 10
+              first_in_chunk = eff_off & 1023
+              last_chunk = (eff_off + out_len - 1) >> 10
+
+              case codes_pt
+              when .u8?
+                tmp = uninitialized StaticArray(UInt8, 1024)
+                tmp_s = Slice.new(tmp.to_unsafe, FastLanes::CHUNK)
+                tp = tmp.to_unsafe
+                written = 0
+                c = first_chunk
+                while c <= last_chunk
+                  FastLanes.unpack_chunk(packed, c * chunk_bytes, bit_width, UInt8, tmp_s)
+                  c_start = c == first_chunk ? first_in_chunk : 0
+                  take = Math.min(FastLanes::CHUNK - c_start, out_len - written)
+                  dp = out128 + written
+                  sp = tp + c_start
+                  k = 0
+                  while k + 4 <= take
+                    dp[k] = val128[sp[k].to_i32]
+                    dp[k + 1] = val128[sp[k + 1].to_i32]
+                    dp[k + 2] = val128[sp[k + 2].to_i32]
+                    dp[k + 3] = val128[sp[k + 3].to_i32]
+                    k += 4
+                  end
+                  while k < take
+                    dp[k] = val128[sp[k].to_i32]
+                    k += 1
+                  end
+                  written += take
+                  break if written >= out_len
+                  c += 1
+                end
+              when .u16?
+                tmp16 = uninitialized StaticArray(UInt16, 1024)
+                tmp16_s = Slice.new(tmp16.to_unsafe, FastLanes::CHUNK)
+                tp16 = tmp16.to_unsafe
+                written = 0
+                c = first_chunk
+                while c <= last_chunk
+                  FastLanes.unpack_chunk(packed, c * chunk_bytes, bit_width, UInt16, tmp16_s)
+                  c_start = c == first_chunk ? first_in_chunk : 0
+                  take = Math.min(FastLanes::CHUNK - c_start, out_len - written)
+                  dp = out128 + written
+                  sp = tp16 + c_start
+                  k = 0
+                  while k + 4 <= take
+                    dp[k] = val128[sp[k].to_i32]
+                    dp[k + 1] = val128[sp[k + 1].to_i32]
+                    dp[k + 2] = val128[sp[k + 2].to_i32]
+                    dp[k + 3] = val128[sp[k + 3].to_i32]
+                    k += 4
+                  end
+                  while k < take
+                    dp[k] = val128[sp[k].to_i32]
+                    k += 1
+                  end
+                  written += take
+                  break if written >= out_len
+                  c += 1
+                end
+              else # .u32?
+                tmp32 = uninitialized StaticArray(UInt32, 1024)
+                tmp32_s = Slice.new(tmp32.to_unsafe, FastLanes::CHUNK)
+                tp32 = tmp32.to_unsafe
+                written = 0
+                c = first_chunk
+                while c <= last_chunk
+                  FastLanes.unpack_chunk(packed, c * chunk_bytes, bit_width, UInt32, tmp32_s)
+                  c_start = c == first_chunk ? first_in_chunk : 0
+                  take = Math.min(FastLanes::CHUNK - c_start, out_len - written)
+                  dp = out128 + written
+                  sp = tp32 + c_start
+                  k = 0
+                  while k + 4 <= take
+                    dp[k] = val128[sp[k].to_i32]
+                    dp[k + 1] = val128[sp[k + 1].to_i32]
+                    dp[k + 2] = val128[sp[k + 2].to_i32]
+                    dp[k + 3] = val128[sp[k + 3].to_i32]
+                    k += 4
+                  end
+                  while k < take
+                    dp[k] = val128[sp[k].to_i32]
+                    k += 1
+                  end
+                  written += take
+                  break if written >= out_len
+                  c += 1
+                end
+              end
+            end
+          end
+
+          Arrow::Utf8ViewArray.new(out_views, vals_raw.data_buffers.map(&.retain), out_len, nil)
+        rescue ex
+          out_views.release
+          raise ex
+        ensure
+          vals_raw.release
+        end
+      end
+
       private def gather_dict_utf8(
         codes : Arrow::ColumnArray,
         vals : Arrow::Utf8ViewArray,
         len : Int32,
         pool : Arrow::MemoryPool,
       ) : Arrow::Utf8ViewArray
-        # Zero-copy Arrow Utf8View gather: copy 16-byte StringView structs directly
+        # Zero-copy Arrow Utf8View gather: copy 16-byte StringView structs directly via UInt128
         # and retain `vals.data_buffers` (0 bytes of string data copied!).
-        out_views = Arrow::AlignedBuffer.allocate(len * sizeof(Arrow::StringView), pool: pool, zero: false)
+        out_views = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(Arrow::StringView), pool: pool, zero: false)
         out_ptr = out_views.as_ptr(Arrow::StringView)
         v_views = vals.views_ptr
         codes_no_null = codes.null_count == 0
@@ -4303,21 +4572,56 @@ module Arrow
 
         begin
           if codes_no_null && vals_no_null
+            out128 = out_views.data_ptr.as(Pointer(UInt128))
+            val128 = v_views.as(Pointer(UInt128))
             case codes
             when Arrow::UInt8Array
               cptr = codes.values_ptr
-              len.times { |i| out_ptr[i] = v_views[cptr[i].to_i32] }
+              i = 0
+              while i + 4 <= len
+                out128[i] = val128[cptr[i].to_i32]
+                out128[i + 1] = val128[cptr[i + 1].to_i32]
+                out128[i + 2] = val128[cptr[i + 2].to_i32]
+                out128[i + 3] = val128[cptr[i + 3].to_i32]
+                i += 4
+              end
+              while i < len
+                out128[i] = val128[cptr[i].to_i32]
+                i += 1
+              end
             when Arrow::UInt16Array
               cptr = codes.values_ptr
-              len.times { |i| out_ptr[i] = v_views[cptr[i].to_i32] }
+              i = 0
+              while i + 4 <= len
+                out128[i] = val128[cptr[i].to_i32]
+                out128[i + 1] = val128[cptr[i + 1].to_i32]
+                out128[i + 2] = val128[cptr[i + 2].to_i32]
+                out128[i + 3] = val128[cptr[i + 3].to_i32]
+                i += 4
+              end
+              while i < len
+                out128[i] = val128[cptr[i].to_i32]
+                i += 1
+              end
             when Arrow::UInt32Array
               cptr = codes.values_ptr
-              len.times { |i| out_ptr[i] = v_views[cptr[i].to_i32] }
+              i = 0
+              while i + 4 <= len
+                out128[i] = val128[cptr[i].to_i32]
+                out128[i + 1] = val128[cptr[i + 1].to_i32]
+                out128[i + 2] = val128[cptr[i + 2].to_i32]
+                out128[i + 3] = val128[cptr[i + 3].to_i32]
+                i += 4
+              end
+              while i < len
+                out128[i] = val128[cptr[i].to_i32]
+                i += 1
+              end
             when Arrow::UInt64Array
               cptr = codes.values_ptr
-              len.times { |i| out_ptr[i] = v_views[cptr[i].to_i32] }
+              len.times { |i| out128[i] = val128[cptr[i].to_i32] }
             else
-              len.times { |i| out_ptr[i] = v_views[read_int_at(codes, i).to_i32] }
+              len.times { |i| out128[i] = val128[read_int_at(codes, i).to_i32] }
             end
             return Arrow::Utf8ViewArray.new(out_views, vals.data_buffers.map(&.retain), len, nil)
           end
@@ -5427,6 +5731,142 @@ module Arrow
         end
       end
 
+      # Fused BitUnpack (+ optional FoR) + Undelta + Untranspose for `fastlanes.delta`,
+      # avoiding allocating & writing a multi-MB intermediate `deltas` AlignedBuffer!
+      private def try_decode_fl_delta_fused(
+        pt : PType,
+        dt : Arrow::DataType,
+        bases_col : Arrow::ColumnArray,
+        deltas_node : ArrayNode,
+        deltas_len : Int32,
+        offset : Int32,
+        out_len : Int32,
+        registry : EncodingRegistry,
+        all_buffers : Array(Bytes),
+        pool : Arrow::MemoryPool,
+      ) : Arrow::ColumnArray?
+        return nil if deltas_len % FastLanes::CHUNK != 0
+        d_enc = registry.resolve(deltas_node.encoding_idx)
+        bp_node : ArrayNode
+        has_for = false
+        ref_sc = VortexScalar.null
+
+        if d_enc == ENC_FL_BITPACKED
+          bp_node = deltas_node
+        elsif d_enc == ENC_FL_FOR && !deltas_node.children.empty? &&
+              registry.resolve(deltas_node.children[0].encoding_idx) == ENC_FL_BITPACKED
+          has_for = true
+          ref_sc = VortexScalar.from_proto(deltas_node.metadata)
+          bp_node = deltas_node.children[0]
+        else
+          return nil
+        end
+
+        bit_width = 0
+        bp_offset = 0
+        patches : PatchesMeta? = nil
+        r = Proto::Reader.new(bp_node.metadata)
+        r.each_field do |f, w|
+          case f
+          when 1 then bit_width = r.read_varint.to_i32
+          when 2 then bp_offset = r.read_varint.to_i32
+          when 3 then patches = PatchesMeta.from_proto(r.read_bytes)
+          else        r.skip(w)
+          end
+        end
+        return nil if bp_offset != 0 || (patches && patches.len > 0_u64)
+
+        val_child = patches ? bp_node.children[patches.chunk_offsets_ptype ? 3 : 2]? : bp_node.children[0]?
+        dv = decode_validity_child(val_child, deltas_len, registry, all_buffers, pool)
+        validity = if dv_bmp = dv
+                     begin
+                       FastLanes.untranspose_bits(dv_bmp, deltas_len, offset, out_len, pool)
+                     ensure
+                       dv_bmp.release
+                     end
+                   else
+                     nil
+                   end
+
+        packed = bp_node.buffers.empty? ? Bytes.empty : all_buffers[bp_node.buffers[0].to_i32]
+        begin
+          case pt
+          when .u8?
+            ref = has_for ? ref_sc.u64_val.to_u8! : 0_u8
+            Arrow::UInt8Array.new(undelta_fused_to_aligned_buffer(UInt8, bases_col, packed, bit_width, ref, has_for, deltas_len, offset, out_len, pool), out_len, validity, dt)
+          when .i8?
+            ref = has_for ? ref_sc.i64_val.to_u8! : 0_u8
+            Arrow::Int8Array.new(undelta_fused_to_aligned_buffer(UInt8, bases_col, packed, bit_width, ref, has_for, deltas_len, offset, out_len, pool), out_len, validity, dt)
+          when .u16?
+            ref = has_for ? ref_sc.u64_val.to_u16! : 0_u16
+            Arrow::UInt16Array.new(undelta_fused_to_aligned_buffer(UInt16, bases_col, packed, bit_width, ref, has_for, deltas_len, offset, out_len, pool), out_len, validity, dt)
+          when .i16?
+            ref = has_for ? ref_sc.i64_val.to_u16! : 0_u16
+            Arrow::Int16Array.new(undelta_fused_to_aligned_buffer(UInt16, bases_col, packed, bit_width, ref, has_for, deltas_len, offset, out_len, pool), out_len, validity, dt)
+          when .u32?
+            ref = has_for ? ref_sc.u64_val.to_u32! : 0_u32
+            Arrow::UInt32Array.new(undelta_fused_to_aligned_buffer(UInt32, bases_col, packed, bit_width, ref, has_for, deltas_len, offset, out_len, pool), out_len, validity, dt)
+          when .i32?
+            ref = has_for ? ref_sc.i64_val.to_u32! : 0_u32
+            Arrow::Int32Array.new(undelta_fused_to_aligned_buffer(UInt32, bases_col, packed, bit_width, ref, has_for, deltas_len, offset, out_len, pool), out_len, validity, dt)
+          when .u64?
+            ref = has_for ? ref_sc.u64_val : 0_u64
+            Arrow::UInt64Array.new(undelta_fused_to_aligned_buffer(UInt64, bases_col, packed, bit_width, ref, has_for, deltas_len, offset, out_len, pool), out_len, validity, dt)
+          when .i64?
+            ref = has_for ? ref_sc.i64_val.to_u64! : 0_u64
+            Arrow::Int64Array.new(undelta_fused_to_aligned_buffer(UInt64, bases_col, packed, bit_width, ref, has_for, deltas_len, offset, out_len, pool), out_len, validity, dt)
+          else
+            validity.try(&.release)
+            nil
+          end
+        rescue ex
+          validity.try(&.release)
+          raise ex
+        end
+      end
+
+      private def undelta_fused_to_aligned_buffer(
+        t : T.class,
+        bases_col : Arrow::ColumnArray,
+        packed : Bytes,
+        bit_width : Int32,
+        ref_val : T,
+        has_for : Bool,
+        deltas_len : Int32,
+        offset : Int32,
+        out_len : Int32,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::AlignedBuffer forall T
+        buf = Arrow::AlignedBuffer.allocate(out_len.to_i64 * sizeof(T), pool: pool, zero: false)
+        return buf if out_len == 0
+        out_ptr = buf.as_ptr(T)
+        b_slice = Slice.new(raw_prim_ptr(bases_col).as(Pointer(T)), bases_col.length)
+        lanes = FastLanes::CHUNK // (sizeof(T) * 8)
+        chunk_bytes = 128 * bit_width
+        first_chunk = offset >> 10
+        first_in_chunk = offset & 1023
+        last_chunk = (offset + out_len - 1) >> 10
+        chunk_tmp = uninitialized StaticArray(T, 1024)
+        tmp_slice = Slice.new(chunk_tmp.to_unsafe, FastLanes::CHUNK)
+
+        written = 0
+        c = first_chunk
+        while c <= last_chunk
+          c_start = c == first_chunk ? first_in_chunk : 0
+          take = Math.min(FastLanes::CHUNK - c_start, out_len - written)
+          if c_start == 0 && take == FastLanes::CHUNK
+            FastLanes.unpack_and_undelta_chunk(b_slice, c * lanes, packed, c * chunk_bytes, bit_width, ref_val, has_for, T, Slice.new(out_ptr + written, FastLanes::CHUNK))
+          else
+            FastLanes.unpack_and_undelta_chunk(b_slice, c * lanes, packed, c * chunk_bytes, bit_width, ref_val, has_for, T, tmp_slice)
+            Arrow::AlignedLibC.memcpy((out_ptr + written).as(Void*), (chunk_tmp.to_unsafe + c_start).as(Void*), (take * sizeof(T)).to_u64)
+          end
+          written += take
+          break if written >= out_len
+          c += 1
+        end
+        buf
+      end
+
       private def decode_fl_delta(
         meta : Bytes,
         children : Array(ArrayNode),
@@ -5453,17 +5893,23 @@ module Arrow
         bases_len = (deltas_len // FastLanes::CHUNK) * lanes + (deltas_len % FastLanes::CHUNK > 0 ? 1 : 0)
 
         bases_col = decode_node(children[0], dtype.with_nullability(false), bases_len, registry, all_buffers, pool)
-        deltas_col = decode_node(children[1], dtype, deltas_len, registry, all_buffers, pool)
         begin
-          validity = if dv = deltas_col.validity
-                       FastLanes.untranspose_bits(dv, deltas_len, offset, len, pool)
-                     else
-                       nil
-                     end
-          build_undelta_array(pt, dtype.to_data_type, bases_col, deltas_col, deltas_len, offset, len, validity, pool)
+          if fused = try_decode_fl_delta_fused(pt, dtype.to_data_type, bases_col, children[1], deltas_len, offset, len, registry, all_buffers, pool)
+            return fused
+          end
+          deltas_col = decode_node(children[1], dtype, deltas_len, registry, all_buffers, pool)
+          begin
+            validity = if dv = deltas_col.validity
+                         FastLanes.untranspose_bits(dv, deltas_len, offset, len, pool)
+                       else
+                         nil
+                       end
+            build_undelta_array(pt, dtype.to_data_type, bases_col, deltas_col, deltas_len, offset, len, validity, pool)
+          ensure
+            deltas_col.release
+          end
         ensure
           bases_col.release
-          deltas_col.release
         end
       end
 
@@ -5698,42 +6144,113 @@ module Arrow
         validity = decode_validity_child(children[0]?, len, registry, all_buffers, pool)
         dict : Bytes? = dict_size > 0 ? node_bufs[0] : nil
         frames = dict_size > 0 ? node_bufs[1..] : node_bufs
-
         total_uncomp = frame_sizes.sum
-        decomp = IO::Memory.new(total_uncomp)
-        frames.each_with_index do |fbuf, fi|
-          usz = frame_sizes[fi]? || 0
-          next if usz == 0
-          decomp.write(ZstdCodec.decompress(fbuf, usz, dict))
-        end
-        raw = decomp.to_slice
 
         stor = dtype.storage_dtype
-        if stor.tag.utf8? || stor.tag.binary?
-          builder = Arrow::Utf8ViewArrayBuilder.new(len, pool: pool)
-          begin
-            pos = 0
-            len.times do |i|
-              if validity && validity.null?(i)
-                builder.append_null
+        # Zero-copy fast path: non-null primitive Zstd -> decompress directly into final AlignedBuffer!
+        if !stor.tag.utf8? && !stor.tag.binary? && validity.nil?
+          pt = stor.ptype.not_nil!
+          expected_bytes = len.to_i64 * pt.byte_width.to_i64
+          if total_uncomp.to_i64 == expected_bytes
+            buf = Arrow::AlignedBuffer.allocate(expected_bytes, pool: pool, zero: false)
+            begin
+              ZstdCodec.with_dctx do |dctx|
+                ddict : LibZstd::DDict? = nil
+                begin
+                  if d = dict
+                    dd = LibZstd.create_ddict(d.to_unsafe.as(Void*), d.size.to_u64)
+                    raise Error.new("Failed to create ZSTD_DDict") if dd.null?
+                    ddict = dd
+                  end
+                  off = 0
+                  frames.each_with_index do |fbuf, fi|
+                    usz = frame_sizes[fi]? || 0
+                    next if usz == 0
+                    n = ZstdCodec.decompress_into(fbuf, buf.data_ptr + off, usz, dctx, ddict)
+                    off += n
+                  end
+                ensure
+                  if dd = ddict
+                    LibZstd.free_ddict(dd)
+                  end
+                end
+              end
+              dt = dtype.to_data_type
+              return case pt
+              when .u8?  then Arrow::UInt8Array.new(buf, len, nil, dt)
+              when .u16? then Arrow::UInt16Array.new(buf, len, nil, dt)
+              when .u32? then Arrow::UInt32Array.new(buf, len, nil, dt)
+              when .u64? then Arrow::UInt64Array.new(buf, len, nil, dt)
+              when .i8?  then Arrow::Int8Array.new(buf, len, nil, dt)
+              when .i16? then Arrow::Int16Array.new(buf, len, nil, dt)
+              when .i32? then Arrow::Int32Array.new(buf, len, nil, dt)
+              when .i64? then Arrow::Int64Array.new(buf, len, nil, dt)
+              when .f32? then Arrow::Float32Array.new(buf, len, nil, dt)
+              when .f64? then Arrow::Float64Array.new(buf, len, nil, dt)
               else
-                slen = IO::ByteFormat::LittleEndian.decode(UInt32, raw[pos, 4]).to_i32
-                pos += 4
-                builder.append_bytes(slen > 0 ? raw[pos, slen] : Bytes.empty)
-                pos += slen
+                buf.release
+                raise UnsupportedError.new("Unsupported Zstd primitive PType #{pt}")
+              end
+            rescue ex
+              buf.release
+              raise ex
+            end
+          end
+        end
+
+        raw_buf = Arrow::AlignedBuffer.allocate(Math.max(1_i64, total_uncomp.to_i64), pool: pool, zero: false)
+        begin
+          off = 0
+          ZstdCodec.with_dctx do |dctx|
+            ddict : LibZstd::DDict? = nil
+            begin
+              if d = dict
+                dd = LibZstd.create_ddict(d.to_unsafe.as(Void*), d.size.to_u64)
+                raise Error.new("Failed to create ZSTD_DDict") if dd.null?
+                ddict = dd
+              end
+              frames.each_with_index do |fbuf, fi|
+                usz = frame_sizes[fi]? || 0
+                next if usz == 0
+                n = ZstdCodec.decompress_into(fbuf, raw_buf.data_ptr + off, usz, dctx, ddict)
+                off += n
+              end
+            ensure
+              if dd = ddict
+                LibZstd.free_ddict(dd)
               end
             end
-            validity.try(&.release)
-            builder.finish
-          rescue ex
-            validity.try(&.release)
-            builder.release
-            raise ex
           end
-        else
-          pt = stor.ptype.not_nil!
-          scattered = scatter_valid_prim(raw, pt.byte_width, len, validity)
-          build_primitive_from_raw(pt, dtype.to_data_type, scattered, len, validity, pool)
+          raw = off > 0 ? Bytes.new(raw_buf.data_ptr, off) : Bytes.empty
+
+          if stor.tag.utf8? || stor.tag.binary?
+            builder = Arrow::Utf8ViewArrayBuilder.new(len, pool: pool)
+            begin
+              pos = 0
+              len.times do |i|
+                if validity && validity.null?(i)
+                  builder.append_null
+                else
+                  slen = IO::ByteFormat::LittleEndian.decode(UInt32, raw[pos, 4]).to_i32
+                  pos += 4
+                  builder.append_bytes(slen > 0 ? raw[pos, slen] : Bytes.empty)
+                  pos += slen
+                end
+              end
+              validity.try(&.release)
+              builder.finish
+            rescue ex
+              validity.try(&.release)
+              builder.release
+              raise ex
+            end
+          else
+            pt = stor.ptype.not_nil!
+            scattered = scatter_valid_prim(raw, pt.byte_width, len, validity)
+            build_primitive_from_raw(pt, dtype.to_data_type, scattered, len, validity, pool)
+          end
+        ensure
+          raw_buf.release
         end
       end
 
@@ -5805,6 +6322,348 @@ module Arrow
         out
       end
 
+      # O(1) single-element offset lookup for `vortex.primitive`, `fastlanes.bitpacked`,
+      # or `fastlanes.for[fastlanes.bitpacked]` (no patches). Used by bulk & parallel
+      # FSST decoding to locate slice boundaries without decoding full offset arrays.
+      private def try_unpack_single_offset(
+        node : ArrayNode,
+        dtype : DType,
+        idx : Int32,
+        registry : EncodingRegistry,
+        all_buffers : Array(Bytes),
+      ) : Int32?
+        enc_id = registry.resolve(node.encoding_idx)
+        pt = dtype.storage_dtype.ptype
+        return nil unless pt
+
+        if enc_id == ENC_FL_FOR && !node.children.empty?
+          ref_sc = VortexScalar.from_proto(node.metadata)
+          inner = try_unpack_single_offset(node.children[0], dtype, idx, registry, all_buffers)
+          return nil unless inner
+          ref_i = pt.signed_int? ? ref_sc.i64_val.to_i32 : ref_sc.u64_val.to_i32
+          return inner &+ ref_i
+        elsif enc_id == ENC_FL_BITPACKED
+          bit_width = 0
+          offset = 0
+          patches : PatchesMeta? = nil
+          r = Proto::Reader.new(node.metadata)
+          r.each_field do |f, w|
+            case f
+            when 1 then bit_width = r.read_varint.to_i32
+            when 2 then offset = r.read_varint.to_i32
+            when 3 then patches = PatchesMeta.from_proto(r.read_bytes)
+            else        r.skip(w)
+            end
+          end
+          return nil if patches && patches.len > 0_u64
+          return 0 if bit_width == 0
+          packed = node.buffers.empty? ? Bytes.empty : all_buffers[node.buffers[0].to_i32]
+          p_ptr = packed.to_unsafe
+          ri = offset + idx
+          case pt
+          when .u8?, .i8?   then FastLanes.unpack_element(p_ptr, ri, bit_width, UInt8).to_i32
+          when .u16?, .i16? then FastLanes.unpack_element(p_ptr, ri, bit_width, UInt16).to_i32
+          when .u32?, .i32? then FastLanes.unpack_element(p_ptr, ri, bit_width, UInt32).to_i32
+          when .u64?, .i64? then FastLanes.unpack_element(p_ptr, ri, bit_width, UInt64).to_i32
+          else                   nil
+          end
+        elsif enc_id == ENC_PRIMITIVE
+          raw = node.buffers.empty? ? Bytes.empty : all_buffers[node.buffers[0].to_i32]
+          rp = raw.to_unsafe
+          case pt
+          when .u8?         then rp[idx].to_i32
+          when .u16?        then rp.as(Pointer(UInt16))[idx].to_i32
+          when .u32?, .i32? then rp.as(Pointer(UInt32))[idx].to_i32
+          when .u64?, .i64? then rp.as(Pointer(UInt64))[idx].to_i32
+          else                   nil
+          end
+        elsif enc_id == ENC_FL_DELTA && node.children.size >= 2 && (pt.u32? || pt.i32? || pt.u64? || pt.i64?)
+          deltas_len = 0
+          d_off = 0
+          r = Proto::Reader.new(node.metadata)
+          r.each_field do |f, w|
+            case f
+            when 1 then deltas_len = r.read_varint.to_i32
+            when 2 then d_off = r.read_varint.to_i32
+            else        r.skip(w)
+            end
+          end
+          eff = d_off + idx
+          full_chunks = deltas_len // FastLanes::CHUNK
+          return nil if eff < 0 || eff >= full_chunks * FastLanes::CHUNK
+
+          chunk = eff >> 10
+          k = eff & 1023
+          fl = FastLanes::FL_ORDER.to_unsafe
+          if pt.u32? || pt.i32?
+            row = k & 31
+            lane = (((k >> 5) & 1) << 4) | (k >> 6)
+            base_v = try_unpack_single_offset(node.children[0], dtype, chunk * 32 + lane, registry, all_buffers)
+            return nil unless base_v
+            d_node = node.children[1]
+            d_enc = registry.resolve(d_node.encoding_idx)
+            d_for_ref = 0_u32
+            if d_enc == ENC_FL_FOR && !d_node.children.empty?
+              ref_sc = VortexScalar.from_proto(d_node.metadata)
+              d_for_ref = pt.signed_int? ? ref_sc.i64_val.to_u32! : ref_sc.u64_val.to_u32!
+              d_node = d_node.children[0]
+              d_enc = registry.resolve(d_node.encoding_idx)
+            end
+            # Fast single-lane sum over 1..32 deltas (no full-array decode!)
+            if d_enc == ENC_FL_BITPACKED
+              bw = 0
+              bp_off = 0
+              d_patches : PatchesMeta? = nil
+              dr = Proto::Reader.new(d_node.metadata)
+              dr.each_field do |f, w|
+                case f
+                when 1 then bw = dr.read_varint.to_i32
+                when 2 then bp_off = dr.read_varint.to_i32
+                when 3 then d_patches = PatchesMeta.from_proto(dr.read_bytes)
+                else        dr.skip(w)
+                end
+              end
+              return nil if bp_off != 0 || (d_patches && d_patches.len > 0_u64)
+              if bw == 0
+                return (base_v.to_u32! &+ d_for_ref &* (row + 1).to_u32).to_i32!
+              end
+              packed = d_node.buffers.empty? ? Bytes.empty : all_buffers[d_node.buffers[0].to_i32]
+              p_ptr = packed.to_unsafe
+              acc = base_v.to_u32!
+              chunk_base = chunk * FastLanes::CHUNK
+              rr = 0
+              while rr <= row
+                rb = (fl[rr >> 3] << 4) + ((rr & 7) << 7)
+                acc &+= FastLanes.unpack_element(p_ptr, chunk_base + rb + lane, bw, UInt32) &+ d_for_ref
+                rr += 1
+              end
+              return acc.to_i32!
+            elsif d_enc == ENC_PRIMITIVE
+              raw = d_node.buffers.empty? ? Bytes.empty : all_buffers[d_node.buffers[0].to_i32]
+              p32 = raw.to_unsafe.as(Pointer(UInt32))
+              acc = base_v.to_u32!
+              chunk_base = chunk * FastLanes::CHUNK
+              rr = 0
+              while rr <= row
+                rb = (fl[rr >> 3] << 4) + ((rr & 7) << 7)
+                acc &+= p32[chunk_base + rb + lane] &+ d_for_ref
+                rr += 1
+              end
+              return acc.to_i32!
+            end
+          else # u64 / i64
+            row = k & 63
+            lane = k >> 6
+            base_v = try_unpack_single_offset(node.children[0], dtype, chunk * 16 + lane, registry, all_buffers)
+            return nil unless base_v
+            d_node = node.children[1]
+            d_enc = registry.resolve(d_node.encoding_idx)
+            d_for_ref64 = 0_u64
+            if d_enc == ENC_FL_FOR && !d_node.children.empty?
+              ref_sc = VortexScalar.from_proto(d_node.metadata)
+              d_for_ref64 = pt.signed_int? ? ref_sc.i64_val.to_u64! : ref_sc.u64_val
+              d_node = d_node.children[0]
+              d_enc = registry.resolve(d_node.encoding_idx)
+            end
+            if d_enc == ENC_FL_BITPACKED
+              bw = 0
+              bp_off = 0
+              d_patches = nil
+              dr = Proto::Reader.new(d_node.metadata)
+              dr.each_field do |f, w|
+                case f
+                when 1 then bw = dr.read_varint.to_i32
+                when 2 then bp_off = dr.read_varint.to_i32
+                when 3 then d_patches = PatchesMeta.from_proto(dr.read_bytes)
+                else        dr.skip(w)
+                end
+              end
+              return nil if bp_off != 0 || (d_patches && d_patches.len > 0_u64)
+              if bw == 0
+                return (base_v.to_u64! &+ d_for_ref64 &* (row + 1).to_u64).to_i32!
+              end
+              packed = d_node.buffers.empty? ? Bytes.empty : all_buffers[d_node.buffers[0].to_i32]
+              p_ptr = packed.to_unsafe
+              acc64 = base_v.to_u64!
+              chunk_base = chunk * FastLanes::CHUNK
+              rr = 0
+              while rr <= row
+                rb = (fl[rr >> 3] << 4) + ((rr & 7) << 7)
+                acc64 &+= FastLanes.unpack_element(p_ptr, chunk_base + rb + lane, bw, UInt64) &+ d_for_ref64
+                rr += 1
+              end
+              return acc64.to_i32!
+            end
+          end
+          nil
+        else
+          nil
+        end
+      end
+
+      # Direct typed FSST view builder avoiding `UInt8 -> Int32` widening copies!
+      private def build_fsst_views_typed(
+        vptr : Pointer(Arrow::StringView),
+        data_ptr : Pointer(UInt8),
+        buf_idx : Int32,
+        row_start : Int32,
+        count : Int32,
+        ul_ptr : Pointer(U),
+        min_ulen : Int32,
+        validity : Arrow::ValidityBitmap?,
+      ) : Nil forall U
+        off = 0
+        if validity.nil?
+          if min_ulen > Arrow::StringView::INLINE_MAX_LEN
+            i = 0
+            while i < count
+              ul = ul_ptr[row_start + i].to_i32
+              vptr[row_start + i] = Arrow::StringView.make_outline(data_ptr + off, ul, buf_idx, off)
+              off += ul
+              i += 1
+            end
+          else
+            i = 0
+            while i < count
+              ul = ul_ptr[row_start + i].to_i32
+              if ul > Arrow::StringView::INLINE_MAX_LEN
+                vptr[row_start + i] = Arrow::StringView.make_outline(data_ptr + off, ul, buf_idx, off)
+              elsif ul > 0
+                vptr[row_start + i] = Arrow::StringView.make_inline(data_ptr + off, ul)
+              else
+                vptr[row_start + i] = Arrow::StringView.new
+              end
+              off += ul
+              i += 1
+            end
+          end
+        else
+          i = 0
+          while i < count
+            r = row_start + i
+            ul = ul_ptr[r].to_i32
+            if validity.null?(r) || ul <= 0
+              vptr[r] = Arrow::StringView.new
+            elsif ul <= Arrow::StringView::INLINE_MAX_LEN
+              vptr[r] = Arrow::StringView.make_inline(data_ptr + off, ul)
+            else
+              vptr[r] = Arrow::StringView.make_outline(data_ptr + off, ul, buf_idx, off)
+            end
+            off += ul if ul > 0
+            i += 1
+          end
+        end
+      end
+
+      @[AlwaysInline]
+      private def build_fsst_views_dispatch(
+        vptr : Pointer(Arrow::StringView),
+        data_ptr : Pointer(UInt8),
+        buf_idx : Int32,
+        row_start : Int32,
+        count : Int32,
+        ulens : Arrow::ColumnArray?,
+        up : Pointer(Int32),
+        const_ulen : Int32?,
+        min_ulen : Int32,
+        validity : Arrow::ValidityBitmap?,
+      ) : Nil
+        if !const_ulen.nil? || !up.null?
+          build_fsst_views_slice(vptr, data_ptr, buf_idx, row_start, count, up, const_ulen, min_ulen, validity)
+          return
+        end
+        case u = ulens
+        when Arrow::UInt8Array
+          build_fsst_views_typed(vptr, data_ptr, buf_idx, row_start, count, u.values_ptr, min_ulen, validity)
+        when Arrow::UInt16Array
+          build_fsst_views_typed(vptr, data_ptr, buf_idx, row_start, count, u.values_ptr, min_ulen, validity)
+        when Arrow::UInt32Array
+          build_fsst_views_typed(vptr, data_ptr, buf_idx, row_start, count, u.values_ptr, min_ulen, validity)
+        when Arrow::Int32Array
+          build_fsst_views_typed(vptr, data_ptr, buf_idx, row_start, count, u.values_ptr, min_ulen, validity)
+        else
+          build_fsst_views_slice(vptr, data_ptr, buf_idx, row_start, count, up, const_ulen, min_ulen, validity)
+        end
+      end
+
+      @[AlwaysInline]
+      private def build_fsst_views_slice(
+        vptr : Pointer(Arrow::StringView),
+        data_ptr : Pointer(UInt8),
+        buf_idx : Int32,
+        row_start : Int32,
+        count : Int32,
+        up : Pointer(Int32),
+        const_ulen : Int32?,
+        min_ulen : Int32,
+        validity : Arrow::ValidityBitmap?,
+      ) : Nil
+        off = 0
+        if validity.nil?
+          if cul = const_ulen
+            if cul > Arrow::StringView::INLINE_MAX_LEN
+              i = 0
+              while i < count
+                vptr[row_start + i] = Arrow::StringView.make_outline(data_ptr + off, cul, buf_idx, off)
+                off += cul
+                i += 1
+              end
+            elsif cul > 0
+              i = 0
+              while i < count
+                vptr[row_start + i] = Arrow::StringView.make_inline(data_ptr + off, cul)
+                off += cul
+                i += 1
+              end
+            else
+              i = 0
+              while i < count
+                vptr[row_start + i] = Arrow::StringView.new
+                i += 1
+              end
+            end
+          elsif min_ulen > Arrow::StringView::INLINE_MAX_LEN
+            # Branchless hot path: all strings are out-of-line (> 12 bytes)
+            i = 0
+            while i < count
+              ul = up[row_start + i]
+              vptr[row_start + i] = Arrow::StringView.make_outline(data_ptr + off, ul, buf_idx, off)
+              off += ul
+              i += 1
+            end
+          else
+            i = 0
+            while i < count
+              ul = up[row_start + i]
+              if ul > Arrow::StringView::INLINE_MAX_LEN
+                vptr[row_start + i] = Arrow::StringView.make_outline(data_ptr + off, ul, buf_idx, off)
+              elsif ul > 0
+                vptr[row_start + i] = Arrow::StringView.make_inline(data_ptr + off, ul)
+              else
+                vptr[row_start + i] = Arrow::StringView.new
+              end
+              off += ul
+              i += 1
+            end
+          end
+        else
+          i = 0
+          while i < count
+            r = row_start + i
+            ul = const_ulen || up[r]
+            if validity.null?(r) || ul <= 0
+              vptr[r] = Arrow::StringView.new
+            elsif ul <= Arrow::StringView::INLINE_MAX_LEN
+              vptr[r] = Arrow::StringView.make_inline(data_ptr + off, ul)
+            else
+              vptr[r] = Arrow::StringView.make_outline(data_ptr + off, ul, buf_idx, off)
+            end
+            off += ul if ul > 0
+            i += 1
+          end
+        end
+      end
+
       private def decode_fsst(
         meta : Bytes,
         children : Array(ArrayNode),
@@ -5818,6 +6677,7 @@ module Arrow
         fsst_cache_key : UInt64? = nil,
         start_row : Int32 = 0,
         slice_len : Int32? = nil,
+        execution_context : Fiber::ExecutionContext? = nil,
       ) : Arrow::Utf8ViewArray
         out_len = if sl = slice_len
                     Math.min(sl, Math.max(0, len - start_row))
@@ -5844,7 +6704,7 @@ module Arrow
         sym_lens_ptr = fsst_table.sym_lens_ptr
 
         if node_bufs.size >= 3
-          # Current 3-buffer format — zero-allocation direct-to-Utf8ViewArray decode!
+          # Current 3-buffer format — bulk zero-copy FSST decode directly into Utf8ViewArray!
           comp_codes = node_bufs[2]
           comp_ptr = comp_codes.to_unsafe
           comp_size = comp_codes.size
@@ -5859,8 +6719,13 @@ module Arrow
           ulen_buf : Arrow::AlignedBuffer? = nil
           coff_buf : Arrow::AlignedBuffer? = nil
           views_buf : Arrow::AlignedBuffer? = nil
-          data_buf : Arrow::AlignedBuffer? = nil
+          data_bufs = [] of Arrow::AlignedBuffer
           begin
+            if out_len == 0
+              vb0 = Arrow::AlignedBuffer.allocate(0_i64, pool: pool, zero: false)
+              return Arrow::Utf8ViewArray.new(vb0, [] of Arrow::AlignedBuffer, 0, nil)
+            end
+
             up = Pointer(Int32).null
             if const_ulen.nil?
               u = if is_sub
@@ -5878,25 +6743,10 @@ module Arrow
                     decode_node(children[0], ulens_dt, len, registry, all_buffers, pool)
                   end
               ulens = u
-              up, ulen_buf = borrow_i32_values(u, out_len, pool)
+              unless u.is_a?(Arrow::UInt8Array) || u.is_a?(Arrow::UInt16Array) || u.is_a?(Arrow::UInt32Array) || u.is_a?(Arrow::Int32Array)
+                up, ulen_buf = borrow_i32_values(u, out_len, pool)
+              end
             end
-
-            c = if is_sub
-                  if sc = try_decode_node_slice(children[1], coffs_dt, len + 1, start_row, out_len + 1, registry, all_buffers, pool)
-                    sc
-                  else
-                    fc = decode_node(children[1], coffs_dt, len + 1, registry, all_buffers, pool)
-                    begin
-                      fc.slice(start_row, out_len + 1)
-                    ensure
-                      fc.release
-                    end
-                  end
-                else
-                  decode_node(children[1], coffs_dt, len + 1, registry, all_buffers, pool)
-                end
-            coffs = c
-            cp, coff_buf = borrow_i32_values(c, out_len + 1, pool)
 
             full_val = decode_validity_child(children[2]?, len, registry, all_buffers, pool)
             validity = if fv = full_val
@@ -5911,14 +6761,292 @@ module Arrow
                          nil
                        end
 
-            # Pass 1: compute exact outline bytes needed (O(1) when constant length + non-null!)
-            total_outline = if validity.nil? && !const_ulen.nil?
+            # Compute total uncompressed bytes & min string length directly over native ulens type
+            # (zero UInt8/UInt16 -> Int32 widening buffer allocation!)
+            total_uncomp = 0_i64
+            min_ulen = Int32::MAX
+            if cul = const_ulen
+              total_uncomp = out_len.to_i64 * Math.max(0, cul).to_i64
+              min_ulen = cul
+            elsif up.null?
+              case u = ulens
+              when Arrow::UInt8Array
+                p8 = u.values_ptr
+                i = 0
+                while i < out_len
+                  ul = p8[i].to_i32
+                  total_uncomp += ul.to_i64
+                  min_ulen = ul if ul < min_ulen
+                  i += 1
+                end
+              when Arrow::UInt16Array
+                p16 = u.values_ptr
+                i = 0
+                while i < out_len
+                  ul = p16[i].to_i32
+                  total_uncomp += ul.to_i64
+                  min_ulen = ul if ul < min_ulen
+                  i += 1
+                end
+              when Arrow::UInt32Array
+                p32 = u.values_ptr
+                i = 0
+                while i < out_len
+                  ul = p32[i].to_i32
+                  total_uncomp += ul.to_i64 if ul > 0
+                  min_ulen = ul if ul < min_ulen
+                  i += 1
+                end
+              when Arrow::Int32Array
+                pi32 = u.values_ptr
+                i = 0
+                while i < out_len
+                  ul = pi32[i]
+                  total_uncomp += ul.to_i64 if ul > 0
+                  min_ulen = ul if ul < min_ulen
+                  i += 1
+                end
+              end
+            else
+              i = 0
+              while i < out_len
+                ul = up[i]
+                total_uncomp += ul.to_i64 if ul > 0
+                min_ulen = ul if ul < min_ulen
+                i += 1
+              end
+            end
+
+            # Parallel bulk FSST fast path when execution_context is available on large chunks
+            {% if flag?(:execution_context) %}
+              if execution_context && out_len >= 16_384 && total_uncomp > 0_i64 && total_uncomp <= (Int32::MAX.to_i64 - 1024_i64)
+                workers = Math.min(System.cpu_count.to_i32, Math.min(16, Math.max(2, out_len // 4_096)))
+                base_rows = out_len // workers
+                rem_rows = out_len % workers
+
+                # Resolve the (workers + 1) compressed boundary offsets (O(1) for bitpacked/for/delta/primitive!)
+                part_starts = Array(Int32).new(workers + 1)
+                acc_r = 0
+                (workers + 1).times do |w|
+                  part_starts << acc_r
+                  if w < workers
+                    acc_r += base_rows + (w < rem_rows ? 1 : 0)
+                  end
+                end
+
+                comp_bounds = Array(Int32).new(workers + 1)
+                bounds_ok = true
+                (workers + 1).times do |w|
+                  if !is_sub && w == 0
+                    comp_bounds << 0
+                  elsif !is_sub && w == workers
+                    comp_bounds << comp_size
+                  elsif off_v = try_unpack_single_offset(children[1], coffs_dt, start_row + part_starts[w], registry, all_buffers)
+                    comp_bounds << off_v
+                  else
+                    bounds_ok = false
+                    break
+                  end
+                end
+
+                unless bounds_ok
+                  c = if is_sub
+                        if sc = try_decode_node_slice(children[1], coffs_dt, len + 1, start_row, out_len + 1, registry, all_buffers, pool)
+                          sc
+                        else
+                          fc = decode_node(children[1], coffs_dt, len + 1, registry, all_buffers, pool)
+                          begin
+                            fc.slice(start_row, out_len + 1)
+                          ensure
+                            fc.release
+                          end
+                        end
+                      else
+                        decode_node(children[1], coffs_dt, len + 1, registry, all_buffers, pool)
+                      end
+                  coffs = c
+                  cp, coff_buf = borrow_i32_values(c, out_len + 1, pool)
+                  comp_bounds.clear
+                  (workers + 1).times { |w| comp_bounds << cp[part_starts[w]] }
+                  bounds_ok = true
+                end
+
+                if bounds_ok && comp_bounds[0] >= 0 && comp_bounds[workers] <= comp_size
+                  # Compute per-worker uncompressed byte totals
+                  part_uncomp = Array(Int32).new(workers, 0)
+                  workers.times do |w|
+                    rs = part_starts[w]
+                    re = part_starts[w + 1]
+                    if cul = const_ulen
+                      part_uncomp[w] = (re - rs) * Math.max(0, cul)
+                    elsif up.null?
+                      pu = 0
+                      case u = ulens
+                      when Arrow::UInt8Array
+                        p8 = u.values_ptr
+                        i = rs; while i < re
+                          pu += p8[i].to_i32; i += 1
+                        end
+                      when Arrow::UInt16Array
+                        p16 = u.values_ptr
+                        i = rs; while i < re
+                          pu += p16[i].to_i32; i += 1
+                        end
+                      when Arrow::UInt32Array
+                        p32 = u.values_ptr
+                        i = rs; while i < re
+                          ul = p32[i].to_i32; pu += ul if ul > 0; i += 1
+                        end
+                      when Arrow::Int32Array
+                        pi32 = u.values_ptr
+                        i = rs; while i < re
+                          ul = pi32[i]; pu += ul if ul > 0; i += 1
+                        end
+                      end
+                      part_uncomp[w] = pu
+                    else
+                      pu = 0
+                      i = rs
+                      while i < re
+                        ul = up[i]
+                        pu += ul if ul > 0
+                        i += 1
+                      end
+                      part_uncomp[w] = pu
+                    end
+                  end
+
+                  vb = Arrow::AlignedBuffer.allocate(out_len.to_i64 * 16_i64, pool: pool, zero: false)
+                  views_buf = vb
+                  vptr = vb.as_ptr(Arrow::StringView)
+
+                  # Each worker owns its own race-free AlignedBuffer (+64B SWAR tail padding)!
+                  workers.times do |w|
+                    data_bufs << Arrow::AlignedBuffer.allocate(part_uncomp[w].to_i64 + 64_i64, pool: pool, zero: false)
+                  end
+
+                  wg = WaitGroup.new(workers)
+                  mismatch = Atomic(Bool).new(false)
+                  ulens_ref = ulens
+                  val_ref = validity
+                  workers.times do |w|
+                    rs = part_starts[w]
+                    rc = part_starts[w + 1] - rs
+                    cs0 = comp_bounds[w]
+                    cs1 = comp_bounds[w + 1]
+                    pu = part_uncomp[w]
+                    dptr = data_bufs[w].data_ptr
+                    execution_context.spawn do
+                      begin
+                        if cs0 < 0 || cs1 < cs0 || cs1 > comp_size
+                          mismatch.set(true)
+                        elsif pu > 0
+                          actual = Fsst.decompress_bulk_padded64(sym_u64_ptr, sym_lens_ptr, comp_ptr + cs0, cs1 - cs0, dptr, pu)
+                          if actual != pu
+                            mismatch.set(true)
+                          else
+                            build_fsst_views_dispatch(vptr, dptr, w, rs, rc, ulens_ref, up, const_ulen, min_ulen, val_ref)
+                          end
+                        else
+                          build_fsst_views_dispatch(vptr, dptr, w, rs, rc, ulens_ref, up, const_ulen, min_ulen, val_ref)
+                        end
+                      ensure
+                        wg.done
+                      end
+                    end
+                  end
+                  if pctx = execution_context.as?(Fiber::ExecutionContext::Parallel)
+                    pctx.scale_up(to: workers)
+                  end
+                  wg.wait
+
+                  unless mismatch.get
+                    views_buf = nil
+                    out_bufs = data_bufs
+                    data_bufs = [] of Arrow::AlignedBuffer
+                    out_validity = validity
+                    validity = nil
+                    return Arrow::Utf8ViewArray.new(vb, out_bufs, out_len, out_validity)
+                  end
+                  # Fall through to exact per-row decode if any slice had non-standard layout
+                  data_bufs.each(&.release)
+                  data_bufs.clear
+                  views_buf.try(&.release)
+                  views_buf = nil
+                end
+              end
+            {% end %}
+
+            # Single-threaded bulk FSST fast path (zero per-row decompress call overhead,
+            # skips decoding `coffs` completely when full segment or O(1) boundary lookup!)
+            if total_uncomp > 0_i64 && total_uncomp <= (Int32::MAX.to_i64 - 64_i64)
+              bulk_s0 = try_unpack_single_offset(children[1], coffs_dt, start_row, registry, all_buffers)
+              bulk_s1 = try_unpack_single_offset(children[1], coffs_dt, start_row + out_len, registry, all_buffers)
+              if bulk_s0.nil? && !is_sub
+                bulk_s0 = 0
+                bulk_s1 = comp_size
+              end
+
+              if (s0 = bulk_s0) && (s1 = bulk_s1) && s0 >= 0 && s1 >= s0 && s1 <= comp_size
+                total_i32 = total_uncomp.to_i32
+                db = Arrow::AlignedBuffer.allocate(total_uncomp + 64_i64, pool: pool, zero: false)
+                data_bufs << db
+                dptr = db.data_ptr
+                actual_total = Fsst.decompress_bulk_padded64(sym_u64_ptr, sym_lens_ptr, comp_ptr + s0, s1 - s0, dptr, total_i32)
+                if actual_total == total_i32
+                  vb = Arrow::AlignedBuffer.allocate(out_len.to_i64 * 16_i64, pool: pool, zero: false)
+                  views_buf = vb
+                  vptr = vb.as_ptr(Arrow::StringView)
+                  build_fsst_views_dispatch(vptr, dptr, 0, 0, out_len, ulens, up, const_ulen, min_ulen, validity)
+                  views_buf = nil
+                  out_bufs = data_bufs
+                  data_bufs = [] of Arrow::AlignedBuffer
+                  out_validity = validity
+                  validity = nil
+                  return Arrow::Utf8ViewArray.new(vb, out_bufs, out_len, out_validity)
+                end
+                # Mismatch (e.g. sliced segment with non-zero base offset): fall through to exact per-row path
+                data_bufs.each(&.release)
+                data_bufs.clear
+              end
+            end
+
+            # Ensure `up` is populated if we fell back to the exact per-row path
+            if const_ulen.nil? && up.null?
+              up, ulen_buf = borrow_i32_values(ulens.not_nil!, out_len, pool)
+            end
+
+            # Exact per-row fallback path (handles all-empty strings, >2GiB, or non-contiguous codes)
+            cp_fallback = Pointer(Int32).null
+            if coffs.nil?
+              c = if is_sub
+                    if sc = try_decode_node_slice(children[1], coffs_dt, len + 1, start_row, out_len + 1, registry, all_buffers, pool)
+                      sc
+                    else
+                      fc = decode_node(children[1], coffs_dt, len + 1, registry, all_buffers, pool)
+                      begin
+                        fc.slice(start_row, out_len + 1)
+                      ensure
+                        fc.release
+                      end
+                    end
+                  else
+                    decode_node(children[1], coffs_dt, len + 1, registry, all_buffers, pool)
+                  end
+              coffs = c
+              cp_fallback, coff_buf = borrow_i32_values(c, out_len + 1, pool)
+            else
+              cp_fallback, coff_buf = borrow_i32_values(coffs.not_nil!, out_len + 1, pool)
+            end
+
+            val_fb = validity
+            total_outline = if val_fb.nil? && !const_ulen.nil?
                               const_ulen > Arrow::StringView::INLINE_MAX_LEN ? out_len.to_i64 * const_ulen.to_i64 : 0_i64
                             else
                               acc = 0_i64
                               i = 0
                               while i < out_len
-                                unless validity && validity.null?(i)
+                                unless val_fb && val_fb.null?(i)
                                   ul = const_ulen || up[i]
                                   acc += ul.to_i64 if ul > Arrow::StringView::INLINE_MAX_LEN
                                 end
@@ -5931,83 +7059,56 @@ module Arrow
             views_buf = vb
             vptr = vb.as_ptr(Arrow::StringView)
 
-            data_bufs = [] of Arrow::AlignedBuffer
             data_ptr = Pointer(UInt8).null
             if total_outline > 0_i64
-              # +64 tail padding guarantees 8-symbol SWAR speculative FSST stores are always in-bounds
               db = Arrow::AlignedBuffer.allocate(total_outline + 64_i64, pool: pool, zero: false)
-              data_buf = db
               data_ptr = db.data_ptr
               data_bufs << db
             end
 
             data_off = 0_i64
-
-            # Fast specialized path: non-null, constant outline length (> 12 bytes)
-            if validity.nil? && (cul = const_ulen) && cul > Arrow::StringView::INLINE_MAX_LEN
-              comp_size_u = comp_size.to_u32!
-              s = out_len > 0 ? cp[0] : 0
-              i = 0
-              while i < out_len
-                e = cp[i + 1]
-                if s.to_u32! > e.to_u32! || e.to_u32! > comp_size_u
-                  raise Error.new("Vortex FSST compressed offsets [#{s}, #{e}) out of bounds for size #{comp_size}")
-                end
-                dst = data_ptr + data_off
-                actual = Fsst.decompress_into_padded64(sym_u64_ptr, sym_lens_ptr, comp_ptr + s, e - s, dst, cul)
-                if actual <= Arrow::StringView::INLINE_MAX_LEN
-                  vptr[i] = Arrow::StringView.make_inline(dst, actual)
-                else
-                  vptr[i] = Arrow::StringView.make_outline(dst, actual, 0, data_off.to_i32)
-                  data_off += actual.to_i64
-                end
-                s = e
-                i += 1
-              end
-            else
-              inline_scratch = StaticArray(UInt8, 24).new(0_u8)
-              inline_ptr = inline_scratch.to_unsafe
-              i = 0
-              while i < out_len
-                if validity && validity.null?(i)
+            inline_scratch = StaticArray(UInt8, 24).new(0_u8)
+            inline_ptr = inline_scratch.to_unsafe
+            i = 0
+            while i < out_len
+              if val_fb && val_fb.null?(i)
+                vptr[i] = Arrow::StringView.new
+              else
+                ul = const_ulen || up[i]
+                if ul <= 0
                   vptr[i] = Arrow::StringView.new
                 else
-                  ul = const_ulen || up[i]
-                  if ul <= 0
-                    vptr[i] = Arrow::StringView.new
+                  s = cp_fallback[i]
+                  e = cp_fallback[i + 1]
+                  if s < 0 || e < s || e > comp_size
+                    raise Error.new("Vortex FSST compressed offsets [#{s}, #{e}) out of bounds for size #{comp_size}")
+                  end
+                  if ul <= Arrow::StringView::INLINE_MAX_LEN
+                    actual = Fsst.decompress_into_padded(sym_u64_ptr, sym_lens_ptr, comp_ptr + s, e - s, inline_ptr, ul)
+                    vptr[i] = Arrow::StringView.make_inline(inline_ptr, actual)
                   else
-                    s = cp[i]
-                    e = cp[i + 1]
-                    if s < 0 || e < s || e > comp_size
-                      raise Error.new("Vortex FSST compressed offsets [#{s}, #{e}) out of bounds for size #{comp_size}")
-                    end
-                    if ul <= Arrow::StringView::INLINE_MAX_LEN
-                      actual = Fsst.decompress_into_padded(sym_u64_ptr, sym_lens_ptr, comp_ptr + s, e - s, inline_ptr, ul)
-                      vptr[i] = Arrow::StringView.make_inline(inline_ptr, actual)
+                    dst = data_ptr + data_off
+                    actual = Fsst.decompress_into_padded64(sym_u64_ptr, sym_lens_ptr, comp_ptr + s, e - s, dst, ul)
+                    if actual <= Arrow::StringView::INLINE_MAX_LEN
+                      vptr[i] = Arrow::StringView.make_inline(dst, actual)
                     else
-                      dst = data_ptr + data_off
-                      actual = Fsst.decompress_into_padded64(sym_u64_ptr, sym_lens_ptr, comp_ptr + s, e - s, dst, ul)
-                      if actual <= Arrow::StringView::INLINE_MAX_LEN
-                        vptr[i] = Arrow::StringView.make_inline(dst, actual)
-                      else
-                        vptr[i] = Arrow::StringView.make_outline(dst, actual, 0, data_off.to_i32)
-                        data_off += actual.to_i64
-                      end
+                      vptr[i] = Arrow::StringView.make_outline(dst, actual, 0, data_off.to_i32)
+                      data_off += actual.to_i64
                     end
                   end
                 end
-                i += 1
               end
+              i += 1
             end
 
-            # Transfer ownership of vb, data_bufs, and validity directly to Utf8ViewArray
             views_buf = nil
-            data_buf = nil
+            out_bufs = data_bufs
+            data_bufs = [] of Arrow::AlignedBuffer
             out_validity = validity
             validity = nil
-            Arrow::Utf8ViewArray.new(vb, data_bufs, out_len, out_validity)
+            Arrow::Utf8ViewArray.new(vb, out_bufs, out_len, out_validity)
           rescue ex
-            data_buf.try(&.release)
+            data_bufs.each(&.release)
             views_buf.try(&.release)
             validity.try(&.release)
             raise ex
@@ -6523,9 +7624,17 @@ module Arrow
                   d_out = dst + written
                   s_in = i32_tmp + c_start
                   if exp_f == 0
-                    take.times { |k| d_out[k] = s_in[k].to_f32 * if10 }
+                    if take == FastLanes::CHUNK
+                      1024.times { |k| d_out[k] = s_in[k].to_f32 * if10 }
+                    else
+                      take.times { |k| d_out[k] = s_in[k].to_f32 * if10 }
+                    end
                   else
-                    take.times { |k| d_out[k] = (s_in[k].to_f32 * f10) * if10 }
+                    if take == FastLanes::CHUNK
+                      1024.times { |k| d_out[k] = (s_in[k].to_f32 * f10) * if10 }
+                    else
+                      take.times { |k| d_out[k] = (s_in[k].to_f32 * f10) * if10 }
+                    end
                   end
                   written += take
                   break if written >= out_len
@@ -6561,9 +7670,17 @@ module Arrow
                   d_out = dst + written
                   s_in = i64_tmp + c_start
                   if exp_f == 0
-                    take.times { |k| d_out[k] = s_in[k].to_f64 * if10 }
+                    if take == FastLanes::CHUNK
+                      1024.times { |k| d_out[k] = s_in[k].to_f64 * if10 }
+                    else
+                      take.times { |k| d_out[k] = s_in[k].to_f64 * if10 }
+                    end
                   else
-                    take.times { |k| d_out[k] = (s_in[k].to_f64 * f10) * if10 }
+                    if take == FastLanes::CHUNK
+                      1024.times { |k| d_out[k] = (s_in[k].to_f64 * f10) * if10 }
+                    else
+                      take.times { |k| d_out[k] = (s_in[k].to_f64 * f10) * if10 }
+                    end
                   end
                   written += take
                   break if written >= out_len

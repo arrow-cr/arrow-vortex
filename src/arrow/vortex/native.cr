@@ -1,12 +1,17 @@
+require "sync"
+
 module Arrow
   module Vortex
     @[Link("zstd", pkg_config: "libzstd")]
     lib LibZstd
       alias DCtx = Void*
+      alias CCtx = Void*
       alias DDict = Void*
 
       fun create_dctx = ZSTD_createDCtx : DCtx
       fun free_dctx = ZSTD_freeDCtx(dctx : DCtx) : LibC::SizeT
+      fun create_cctx = ZSTD_createCCtx : CCtx
+      fun free_cctx = ZSTD_freeCCtx(cctx : CCtx) : LibC::SizeT
       fun create_ddict = ZSTD_createDDict(dict : Void*, dict_size : LibC::SizeT) : DDict
       fun free_ddict = ZSTD_freeDDict(ddict : DDict) : LibC::SizeT
       fun decompress_dctx = ZSTD_decompressDCtx(
@@ -23,6 +28,14 @@ module Arrow
         src : Void*,
         src_size : LibC::SizeT,
         ddict : DDict,
+      ) : LibC::SizeT
+      fun compress_cctx = ZSTD_compressCCtx(
+        cctx : CCtx,
+        dst : Void*,
+        dst_capacity : LibC::SizeT,
+        src : Void*,
+        src_size : LibC::SizeT,
+        compression_level : LibC::Int,
       ) : LibC::SizeT
       fun compress = ZSTD_compress(
         dst : Void*,
@@ -59,62 +72,120 @@ module Arrow
     module ZstdCodec
       extend self
 
+      MAX_POOLED_CTX = 32
+      @@dctx_mutex = Sync::Mutex.new
+      @@dctx_pool = [] of LibZstd::DCtx
+      @@cctx_mutex = Sync::Mutex.new
+      @@cctx_pool = [] of LibZstd::CCtx
+
+      def with_dctx(&)
+        dctx = @@dctx_mutex.synchronize { @@dctx_pool.pop? } || LibZstd.create_dctx
+        raise Error.new("Failed to create ZSTD_DCtx") if dctx.null?
+        begin
+          yield dctx
+        ensure
+          returned = @@dctx_mutex.synchronize do
+            if @@dctx_pool.size < MAX_POOLED_CTX
+              @@dctx_pool << dctx
+              true
+            else
+              false
+            end
+          end
+          LibZstd.free_dctx(dctx) unless returned
+        end
+      end
+
+      def with_cctx(&)
+        cctx = @@cctx_mutex.synchronize { @@cctx_pool.pop? } || LibZstd.create_cctx
+        raise Error.new("Failed to create ZSTD_CCtx") if cctx.null?
+        begin
+          yield cctx
+        ensure
+          returned = @@cctx_mutex.synchronize do
+            if @@cctx_pool.size < MAX_POOLED_CTX
+              @@cctx_pool << cctx
+              true
+            else
+              false
+            end
+          end
+          LibZstd.free_cctx(cctx) unless returned
+        end
+      end
+
+      def decompress_into(
+        src : Bytes,
+        dst_ptr : Pointer(UInt8),
+        dst_cap : Int32,
+        dctx : LibZstd::DCtx,
+        ddict : LibZstd::DDict? = nil,
+      ) : Int32
+        return 0 if dst_cap == 0
+        res = if dd = ddict
+                LibZstd.decompress_using_ddict(
+                  dctx,
+                  dst_ptr.as(Void*),
+                  dst_cap.to_u64,
+                  src.to_unsafe.as(Void*),
+                  src.size.to_u64,
+                  dd
+                )
+              else
+                LibZstd.decompress_dctx(
+                  dctx,
+                  dst_ptr.as(Void*),
+                  dst_cap.to_u64,
+                  src.to_unsafe.as(Void*),
+                  src.size.to_u64
+                )
+              end
+        if LibZstd.is_error(res) != 0
+          msg = String.new(LibZstd.get_error_name(res))
+          raise Error.new("Zstd decompression failed: #{msg}")
+        end
+        res.to_i32
+      end
+
       def decompress(src : Bytes, expected_size : Int32, dict : Bytes? = nil) : Bytes
         return Bytes.empty if expected_size == 0
         dst = Bytes.new(expected_size)
-        dctx = LibZstd.create_dctx
-        raise Error.new("Failed to create ZSTD_DCtx") if dctx.null?
-        ddict : LibZstd::DDict? = nil
-        begin
-          res = if d = dict
-                  dd = LibZstd.create_ddict(d.to_unsafe.as(Void*), d.size.to_u64)
-                  raise Error.new("Failed to create ZSTD_DDict") if dd.null?
-                  ddict = dd
-                  LibZstd.decompress_using_ddict(
-                    dctx,
-                    dst.to_unsafe.as(Void*),
-                    dst.size.to_u64,
-                    src.to_unsafe.as(Void*),
-                    src.size.to_u64,
-                    dd
-                  )
-                else
-                  LibZstd.decompress_dctx(
-                    dctx,
-                    dst.to_unsafe.as(Void*),
-                    dst.size.to_u64,
-                    src.to_unsafe.as(Void*),
-                    src.size.to_u64
-                  )
-                end
-          if LibZstd.is_error(res) != 0
-            msg = String.new(LibZstd.get_error_name(res))
-            raise Error.new("Zstd decompression failed: #{msg}")
+        with_dctx do |dctx|
+          ddict : LibZstd::DDict? = nil
+          begin
+            if d = dict
+              dd = LibZstd.create_ddict(d.to_unsafe.as(Void*), d.size.to_u64)
+              raise Error.new("Failed to create ZSTD_DDict") if dd.null?
+              ddict = dd
+            end
+            n = decompress_into(src, dst.to_unsafe, dst.size, dctx, ddict)
+            dst[0, n]
+          ensure
+            if dd = ddict
+              LibZstd.free_ddict(dd)
+            end
           end
-          dst[0, res.to_i32]
-        ensure
-          if dd = ddict
-            LibZstd.free_ddict(dd)
-          end
-          LibZstd.free_dctx(dctx)
         end
       end
 
       def compress(src : Bytes, level : Int32 = 3) : Bytes
         bound = LibZstd.compress_bound(src.size.to_u64).to_i32
         dst = Bytes.new(bound)
-        res = LibZstd.compress(
-          dst.to_unsafe.as(Void*),
-          dst.size.to_u64,
-          src.to_unsafe.as(Void*),
-          src.size.to_u64,
-          level
-        )
-        if LibZstd.is_error(res) != 0
-          msg = String.new(LibZstd.get_error_name(res))
-          raise Error.new("Zstd compression failed: #{msg}")
+        with_cctx do |cctx|
+          res = LibZstd.compress_cctx(
+            cctx,
+            dst.to_unsafe.as(Void*),
+            dst.size.to_u64,
+            src.to_unsafe.as(Void*),
+            src.size.to_u64,
+            level
+          )
+          if LibZstd.is_error(res) != 0
+            msg = String.new(LibZstd.get_error_name(res))
+            raise Error.new("Zstd compression failed: #{msg}")
+          end
+          dst[0, res.to_i32]
         end
-        dst[0, res.to_i32]
       end
 
       # Decompresses a self-describing Zstd frame whose content size is stored in the frame header.
