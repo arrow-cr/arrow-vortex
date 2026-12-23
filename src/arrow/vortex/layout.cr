@@ -1,6 +1,7 @@
 require "sync"
-require "arrow-ipc"
+require "flatbuffers"
 require "arrow-predicate"
+require "arrow-stats"
 require "./proto"
 require "./dtype"
 require "./encodings"
@@ -300,16 +301,17 @@ module Arrow
 
       def self.parse(bytes : Bytes) : FlatLayoutMeta
         return new(nil) if bytes.empty?
-        r = Proto::Reader.new(bytes)
+        r = ::Protobuf::SliceReader.new(bytes)
         tree : Bytes? = nil
-        while tag = r.next_tag
-          field, wire = tag
+        r.each_field do |field, wire|
           case field
-          when 1 then tree = r.read_bytes
-          else        r.skip(wire)
+          when 1 then tree = r.read_slice
+          else        r.skip_field(wire, field)
           end
         end
         new(tree)
+      rescue ex : ::Protobuf::Error
+        raise Error.new(ex.message)
       end
     end
 
@@ -327,20 +329,21 @@ module Arrow
       end
 
       def self.parse(bytes : Bytes) : DictLayoutMeta
-        r = Proto::Reader.new(bytes)
+        r = ::Protobuf::SliceReader.new(bytes)
         cp = PType::U8
         nullable_codes : Bool? = nil
         all_ref : Bool? = nil
-        while tag = r.next_tag
-          field, wire = tag
+        r.each_field do |field, wire|
           case field
           when 1 then cp = PType.from_value(r.read_varint.to_u8)
           when 2 then nullable_codes = r.read_bool
           when 3 then all_ref = r.read_bool
-          else        r.skip(wire)
+          else        r.skip_field(wire, field)
           end
         end
         new(cp, nullable_codes, all_ref)
+      rescue ex : ::Protobuf::Error
+        raise Error.new(ex.message)
       end
     end
 
@@ -369,14 +372,12 @@ module Arrow
       # `[version = 1_u8][ZonedMetadata protobuf { zone_len(1), aggregate_specs[](2) }]`.
       def self.encode_zoned(zone_len : UInt32, aggregate_ids : Array(String)) : Bytes
         raise ArgumentError.new("vortex.zoned zone_len must be > 0, got #{zone_len}") if zone_len == 0_u32
-        w = Proto::Writer.new
-        w.write_u32(1, zone_len)
-        aggregate_ids.each do |id|
-          sw = Proto::Writer.new
-          sw.write_string(1, id)
-          w.write_bytes(2, sw.to_slice)
+        pb = Proto.encode do |w|
+          w.write_uint32_field(1, zone_len)
+          aggregate_ids.each do |id|
+            w.write_message(2) { |sw| sw.write_string_field(1, id, emit_empty: true) }
+          end
         end
-        pb = w.to_slice
         result = Bytes.new(1 + pb.size)
         result[0] = 1_u8
         pb.copy_to(result[1, pb.size]) unless pb.empty?
@@ -397,25 +398,6 @@ module Arrow
         names << "vortex.null_count"
         dtypes << DType.primitive(PType::U64, true)
         DType.struct(names, dtypes, nullable: false)
-      end
-
-      # Encodes `vortex.stats` metadata for `[Stat::Max, Stat::Min]`.
-      def self.encode_legacy_min_max(zone_len : UInt32) : Bytes
-        dst = Bytes.new(6, 0_u8)
-        IO::ByteFormat::LittleEndian.encode(zone_len, dst[0, 4])
-        # Stat::Max = bit 3, Stat::Min = bit 4 => (1 << 3) | (1 << 4) = 0x18; 2-byte bitset for 9 stats
-        dst[4] = 0x18_u8
-        dst[5] = 0x00_u8
-        dst
-      end
-
-      def self.legacy_min_max_dtype(col_dtype : DType) : DType
-        nd = col_dtype.as_nullable
-        DType.struct(
-          ["max", "max_is_truncated", "min", "min_is_truncated"],
-          [nd, DType.bool(false), nd, DType.bool(false)],
-          nullable: false,
-        )
       end
 
       def self.supports_min_max?(dtype : DType) : Bool
@@ -479,29 +461,27 @@ module Arrow
 
       def self.parse_zoned(bytes : Bytes, col_dtype : DType) : ZoneLayoutMeta?
         return nil if bytes.size < 2 || bytes[0] != 1_u8
-        r = Proto::Reader.new(bytes[1..])
+        r = ::Protobuf::SliceReader.new(bytes[1..])
         zone_len = 0_u32
         specs = [] of {String, Bytes}
-        while tag = r.next_tag
-          field, wire = tag
+        r.each_field do |field, wire|
           case field
           when 1
             zone_len = r.read_varint.to_u32
           when 2
-            sr = Proto::Reader.new(r.read_bytes)
+            sr = r.read_sub_reader
             sid = ""
             sopts = Bytes.empty
-            while stag = sr.next_tag
-              sf, sw = stag
+            sr.each_field do |sf, sw|
               case sf
               when 1 then sid = sr.read_string
-              when 2 then sopts = sr.read_bytes
-              else        sr.skip(sw)
+              when 2 then sopts = sr.read_slice
+              else        sr.skip_field(sw, sf)
               end
             end
             specs << {sid, sopts}
           else
-            r.skip(wire)
+            r.skip_field(wire, field)
           end
         end
 
@@ -607,136 +587,6 @@ module Arrow
       end
     end
 
-    # Computes min/max values for a column chunk to populate `vortex.stats` zone maps.
-    module ZoneStatsBuilder
-      extend self
-
-      def build_stats_struct(
-        chunks : Array(Arrow::ColumnArray),
-        col_dtype : DType,
-        pool : Arrow::MemoryPool,
-      ) : Arrow::StructArray
-        n = chunks.size
-        min_col = build_extreme_column(chunks, col_dtype, is_max: false, pool: pool)
-        max_col = build_extreme_column(chunks, col_dtype, is_max: true, pool: pool)
-        false_vals = Array(Bool).new(n, false)
-        max_trunc = Arrow::BooleanArray.from_values(false_vals, pool: pool)
-        min_trunc = Arrow::BooleanArray.from_values(false_vals, pool: pool)
-
-        stats_dt = ZoneLayoutMeta.legacy_min_max_dtype(col_dtype)
-        Arrow::StructArray.new(
-          stats_dt.field_names.dup,
-          [max_col, max_trunc, min_col, min_trunc] of Arrow::ColumnArray,
-          n,
-          nil,
-          stats_dt.to_data_type,
-        )
-      end
-
-      private def build_extreme_column(
-        chunks : Array(Arrow::ColumnArray),
-        col_dtype : DType,
-        is_max : Bool,
-        pool : Arrow::MemoryPool,
-      ) : Arrow::ColumnArray
-        dt = col_dtype.to_data_type
-        case dt.kind
-        when .int8?  then extreme_prim(chunks, Int8, dt, is_max, pool)
-        when .int16? then extreme_prim(chunks, Int16, dt, is_max, pool)
-        when .int32?, .date32?
-          extreme_prim(chunks, Int32, dt, is_max, pool)
-        when .int64?, .timestamp?, .duration?
-          extreme_prim(chunks, Int64, dt, is_max, pool)
-        when .uint8?   then extreme_prim(chunks, UInt8, dt, is_max, pool)
-        when .uint16?  then extreme_prim(chunks, UInt16, dt, is_max, pool)
-        when .uint32?  then extreme_prim(chunks, UInt32, dt, is_max, pool)
-        when .uint64?  then extreme_prim(chunks, UInt64, dt, is_max, pool)
-        when .float32? then extreme_prim(chunks, Float32, dt, is_max, pool)
-        when .float64? then extreme_prim(chunks, Float64, dt, is_max, pool)
-        when .boolean?
-          vals = Array(Bool?).new(chunks.size)
-          chunks.each do |c|
-            ba = c.as(Arrow::BooleanArray)
-            best : Bool? = nil
-            ba.length.times do |i|
-              next if ba.null?(i)
-              v = ba.raw_value(i)
-              if best.nil? || (is_max ? (v && !best) : (!v && best))
-                best = v
-              end
-            end
-            vals << best
-          end
-          Arrow::BooleanArray.from_nullable(vals, pool: pool)
-        when .utf8_view?, .binary_view?
-          vals = Array(String?).new(chunks.size)
-          chunks.each do |c|
-            ua = c.as(Arrow::Utf8ViewArray)
-            best : Bytes? = nil
-            ua.length.times do |i|
-              next if ua.null?(i)
-              s = ua.raw_bytes(i)
-              if best.nil? || (is_max ? cmp_bytes(s, best) > 0 : cmp_bytes(s, best) < 0)
-                best = s
-              end
-            end
-            vals << best.try { |b| String.new(b) }
-          end
-          Arrow::Utf8ViewArray.from_nullable(vals, pool: pool)
-        else
-          raise UnsupportedError.new("Unsupported zone stats column type: #{dt}")
-        end
-      end
-
-      private def extreme_prim(
-        chunks : Array(Arrow::ColumnArray),
-        type : T.class,
-        dt : Arrow::DataType,
-        is_max : Bool,
-        pool : Arrow::MemoryPool,
-      ) : Arrow::PrimitiveArray(T) forall T
-        n = chunks.size
-        buf = Arrow::AlignedBuffer.allocate(n * sizeof(T), pool: pool, zero: true)
-        ptr = buf.as_ptr(T)
-        valid_bits = Array(Bool).new(n, false)
-        any_null = false
-
-        chunks.each_with_index do |c, ci|
-          pa = c.as(Arrow::PrimitiveArray(T))
-          pptr = pa.values_ptr
-          best : T? = nil
-          pa.length.times do |i|
-            next if pa.null?(i)
-            v = pptr[i]
-            if v.is_a?(Float32) || v.is_a?(Float64)
-              next if v.nan?
-            end
-            if best.nil? || (is_max ? v > best : v < best)
-              best = v
-            end
-          end
-          if b = best
-            ptr[ci] = b
-            valid_bits[ci] = true
-          else
-            any_null = true
-          end
-        end
-
-        val = any_null ? Arrow::ValidityBitmap.from_bools(valid_bits, pool: pool) : nil
-        Arrow::PrimitiveArray(T).new(buf, n, val, dt)
-      end
-
-      private def cmp_bytes(a : Bytes, b : Bytes) : Int32
-        lim = Math.min(a.size, b.size)
-        lim.times do |i|
-          d = a[i].to_i32 - b[i].to_i32
-          return d if d != 0
-        end
-        a.size <=> b.size
-      end
-    end
-
     # Per-column decoded zone-map summary used by `ZonePruner` during scans.
     class ColumnZoneMap
       getter zone_len : Int64
@@ -820,19 +670,21 @@ module Arrow
             nil
           else
             case col
-            when Arrow::Int8Array     then col.values_ptr[i].to_i64
-            when Arrow::Int16Array    then col.values_ptr[i].to_i64
-            when Arrow::Int32Array    then col.values_ptr[i].to_i64
-            when Arrow::Int64Array    then col.values_ptr[i]
-            when Arrow::UInt8Array    then col.values_ptr[i].to_u64
-            when Arrow::UInt16Array   then col.values_ptr[i].to_u64
-            when Arrow::UInt32Array   then col.values_ptr[i].to_u64
-            when Arrow::UInt64Array   then col.values_ptr[i]
-            when Arrow::Float32Array  then col.values_ptr[i].to_f64
-            when Arrow::Float64Array  then col.values_ptr[i]
-            when Arrow::Utf8ViewArray then String.new(col.raw_bytes(i))
-            when Arrow::BooleanArray  then col.raw_value(i)
-            else                           nil
+            when Arrow::Int8Array       then col.values_ptr[i].to_i64
+            when Arrow::Int16Array      then col.values_ptr[i].to_i64
+            when Arrow::Int32Array      then col.values_ptr[i].to_i64
+            when Arrow::Int64Array      then col.values_ptr[i]
+            when Arrow::UInt8Array      then col.values_ptr[i].to_u64
+            when Arrow::UInt16Array     then col.values_ptr[i].to_u64
+            when Arrow::UInt32Array     then col.values_ptr[i].to_u64
+            when Arrow::UInt64Array     then col.values_ptr[i]
+            when Arrow::Float32Array    then col.values_ptr[i].to_f64
+            when Arrow::Float64Array    then col.values_ptr[i]
+            when Arrow::Utf8ViewArray   then String.new(col.raw_bytes(i))
+            when Arrow::BinaryViewArray then col.raw_bytes(i).dup
+            when Arrow::Decimal128Array then col.values_ptr[i]
+            when Arrow::BooleanArray    then col.raw_value(i)
+            else                             nil
             end
           end
         end
@@ -843,7 +695,7 @@ module Arrow
       end
     end
 
-    alias CachedZoneBound = Int64 | UInt64 | Float64 | String | Bool | Nil
+    alias CachedZoneBound = Arrow::PredicateValue
 
     # Immutable, off-pool cached copy of a column's zone-map statistics stored
     # on `FileMetadata` so repeated filtered scans skip disk reads and Vortex
@@ -897,9 +749,8 @@ module Arrow
     alias ZonePredicate = Arrow::Predicate
 
     # Evaluates `ZonePredicate` (`Arrow::Predicate`)s against per-column `ColumnZoneMap` /
-    # `CachedZoneMap` min/max/null_count statistics to prune row ranges that provably contain
-    # zero matching rows. Supports `AND`, `OR`, `NOT`, `=`, `!=`, `<`, `<=`, `>`, `>=`, `IN`,
-    # `NOT IN`, `IS NULL`, `IS NOT NULL`, and `AlwaysFalse`.
+    # `CachedZoneMap` min/max/null_count statistics by delegating predicate evaluation to
+    # `Arrow::Stats::Pruner`.
     module ZonePruner
       extend self
 
@@ -911,242 +762,162 @@ module Arrow
         predicates : Array(ZonePredicate),
       ) : Bool forall T
         return false if predicates.empty? || range_end <= range_start
-        predicates.any? { |p| prune_for_pred?(range_start, range_end, zone_maps, schema, p) }
+        return true if predicates.any?(&.kind.always_false?)
+        return false if zone_maps.empty?
+
+        if shared_zones = overlapping_shared_zones(range_start, range_end, zone_maps)
+          return false if shared_zones.empty?
+          cols = Hash(String, Arrow::Stats::ColumnStats).new(initial_capacity: zone_maps.size)
+          return shared_zones.all? do |zi|
+            cols.clear
+            zone_maps.each do |col_idx, zm|
+              cols[schema[col_idx].name] = zone_column_stats(zm, zi)
+            end
+            Arrow::Stats::Pruner.can_prune_all?(predicates, 2_i64, cols)
+          end
+        end
+
+        cols = Hash(String, Arrow::Stats::ColumnStats).new(initial_capacity: zone_maps.size)
+        zone_maps.each do |col_idx, zm|
+          if merged = merged_column_stats(range_start, range_end, zm)
+            cols[schema[col_idx].name] = merged
+          end
+        end
+        Arrow::Stats::Pruner.can_prune_all?(predicates, 2_i64, cols)
       end
 
-      private def prune_for_pred?(
+      private def overlapping_shared_zones(
         range_start : Int64,
         range_end : Int64,
         zone_maps : Hash(Int32, T),
-        schema : Arrow::Schema,
-        pred : ZonePredicate,
-      ) : Bool forall T
-        case pred.kind
-        when .always_false?
-          true
-        when .not?
-          inner = pred.left || return false
-          prune_for_not_pred?(range_start, range_end, zone_maps, schema, inner)
-        when .is_null?
-          prune_is_null?(range_start, range_end, zone_maps, schema, pred.column, negated: pred.negated?)
-        when .is_not_null?
-          prune_is_null?(range_start, range_end, zone_maps, schema, pred.column, negated: !pred.negated?)
-        when .in_list?
-          vals = pred.values
-          if pred.negated?
-            return false if vals.nil? || vals.empty?
-            col_idx = schema.index_of?(pred.column) || return false
-            zm = zone_maps[col_idx]? || return false
-            all_overlapping_zones_pruned?(range_start, range_end, zm) do |zi|
-              vals.any? { |v| !v.nil? && zone_pruned?(zm, zi, PredicateOp::Neq, v) }
-            end
-          else
-            return true if vals.nil? || vals.empty?
-            col_idx = schema.index_of?(pred.column) || return false
-            zm = zone_maps[col_idx]? || return false
-            all_overlapping_zones_pruned?(range_start, range_end, zm) do |zi|
-              vals.all? { |v| v.nil? || zone_pruned?(zm, zi, PredicateOp::Eq, v) }
-            end
-          end
-        when .and?
-          l = pred.left
-          r = pred.right
-          return false unless l && r
-          prune_for_pred?(range_start, range_end, zone_maps, schema, l) ||
-            prune_for_pred?(range_start, range_end, zone_maps, schema, r)
-        when .or?
-          l = pred.left
-          r = pred.right
-          return false unless l && r
-          prune_for_pred?(range_start, range_end, zone_maps, schema, l) &&
-            prune_for_pred?(range_start, range_end, zone_maps, schema, r)
-        when .compare?
-          val = pred.value
-          return false if val.nil?
-          col_idx = schema.index_of?(pred.column) || return false
-          zm = zone_maps[col_idx]? || return false
-          all_overlapping_zones_pruned?(range_start, range_end, zm) do |zi|
-            zone_pruned?(zm, zi, pred.op, val)
-          end
-        else
-          false
-        end
-      end
-
-      private def prune_is_null?(
-        range_start : Int64,
-        range_end : Int64,
-        zone_maps : Hash(Int32, T),
-        schema : Arrow::Schema,
-        column : String,
-        negated : Bool,
-      ) : Bool forall T
-        col_idx = schema.index_of?(column) || return false
-        zm = zone_maps[col_idx]? || return false
-        all_overlapping_zones_pruned?(range_start, range_end, zm) do |zi|
-          if nc = zm.null_count_at(zi)
-            if negated
-              # IS NOT NULL: prune if every row in zone is null
-              rc = zm.zone_row_count(zi)
-              rc > 0 && nc.to_i64 >= rc
-            else
-              # IS NULL: prune if zero nulls in zone
-              nc == 0_u64
-            end
-          else
-            false
+      ) : Array(Int32)? forall T
+        first_zm = zone_maps.each_value.first
+        zone_maps.each_value do |zm|
+          if zm.zone_len != first_zm.zone_len ||
+             zm.num_zones != first_zm.num_zones ||
+             zm.zone_ranges != first_zm.zone_ranges
+            return nil
           end
         end
+        overlapping_zones(range_start, range_end, first_zm)
       end
 
-      private def prune_for_not_pred?(
-        range_start : Int64,
-        range_end : Int64,
-        zone_maps : Hash(Int32, T),
-        schema : Arrow::Schema,
-        inner : ZonePredicate,
-      ) : Bool forall T
-        case inner.kind
-        when .always_false?
-          false
-        when .not?
-          inner_left = inner.left || return false
-          prune_for_pred?(range_start, range_end, zone_maps, schema, inner_left)
-        when .is_null?
-          prune_is_null?(range_start, range_end, zone_maps, schema, inner.column, negated: !inner.negated?)
-        when .is_not_null?
-          prune_is_null?(range_start, range_end, zone_maps, schema, inner.column, negated: inner.negated?)
-        when .in_list?
-          flipped = ZonePredicate.new(ZonePredicate::Kind::InList, column: inner.column, values: inner.values, negated: !inner.negated?)
-          prune_for_pred?(range_start, range_end, zone_maps, schema, flipped)
-        when .and?
-          l = inner.left
-          r = inner.right
-          return false unless l && r
-          # NOT (a AND b) => (NOT a) OR (NOT b) -> prune iff BOTH (NOT a) and (NOT b) prune!
-          prune_for_not_pred?(range_start, range_end, zone_maps, schema, l) &&
-            prune_for_not_pred?(range_start, range_end, zone_maps, schema, r)
-        when .or?
-          l = inner.left
-          r = inner.right
-          return false unless l && r
-          # NOT (a OR b) => (NOT a) AND (NOT b) -> prune if EITHER prunes!
-          prune_for_not_pred?(range_start, range_end, zone_maps, schema, l) ||
-            prune_for_not_pred?(range_start, range_end, zone_maps, schema, r)
-        when .compare?
-          flipped = ZonePredicate.new(ZonePredicate::Kind::Compare, column: inner.column, op: inner.op.negate, value: inner.value)
-          prune_for_pred?(range_start, range_end, zone_maps, schema, flipped)
-        else
-          false
-        end
-      end
-
-      private def all_overlapping_zones_pruned?(
+      private def overlapping_zones(
         range_start : Int64,
         range_end : Int64,
         zm : ColumnZoneMap | CachedZoneMap,
-        &block : Int32 -> Bool
-      ) : Bool
+      ) : Array(Int32)?
         if ranges = zm.zone_ranges
-          return false if ranges.empty? || ranges.size > zm.num_zones
-          any_overlap = false
+          return nil if ranges.empty? || ranges.size > zm.num_zones
+          zones = [] of Int32
           ranges.each_with_index do |(zs, ze), zi|
             next if ze <= range_start || zs >= range_end
-            any_overlap = true
-            return false unless yield zi
+            zones << zi
           end
-          return any_overlap
+          return zones
         end
 
-        return false unless zm.zone_len > 0
-
+        return nil unless zm.zone_len > 0
         first_z = (range_start // zm.zone_len).to_i32
         last_z = ((range_end - 1) // zm.zone_len).to_i32
-        return false if first_z < 0 || last_z >= zm.num_zones
-
-        (first_z..last_z).all? { |zi| yield zi }
+        return nil if first_z < 0 || last_z >= zm.num_zones
+        (first_z..last_z).to_a
       end
 
-      private def zone_pruned?(
+      private def merged_column_stats(
+        range_start : Int64,
+        range_end : Int64,
+        zm : ColumnZoneMap | CachedZoneMap,
+      ) : Arrow::Stats::ColumnStats?
+        zones = overlapping_zones(range_start, range_end, zm)
+        return nil if zones.nil? || zones.empty?
+
+        all_zero_nulls = true
+        all_full_nulls = true
+        any_missing_min = false
+        any_missing_max = false
+        acc = Arrow::Stats::ColumnStats.new
+
+        zones.each do |zi|
+          st = zone_column_stats(zm, zi)
+          all_zero_nulls = false if st.null_count != 0_i64
+          all_full_nulls = false if st.null_count < 2_i64
+          unless st.null_count >= 2_i64
+            any_missing_min = true if st.min.nil?
+            any_missing_max = true if st.max.nil?
+            acc = acc.merge(st)
+          end
+        end
+
+        eff_nc = all_full_nulls ? 2_i64 : (all_zero_nulls ? 0_i64 : 1_i64)
+        Arrow::Stats::ColumnStats.new(
+          null_count: eff_nc,
+          min: any_missing_min ? nil : acc.min,
+          max: any_missing_max ? nil : acc.max,
+        )
+      end
+
+      # Builds an `Arrow::Stats::ColumnStats` for zone `zi` normalized to a 2-row
+      # sentinel (`0` = zero nulls, `1` = mixed or unknown nulls, `2` = all null)
+      # so `Arrow::Stats::Pruner` remains sound even when `null_count` is absent.
+      private def zone_column_stats(
         zm : ColumnZoneMap | CachedZoneMap,
         zi : Int32,
-        op : PredicateOp,
-        val : PredicateValue,
-      ) : Bool
-        return false if val.nil?
+      ) : Arrow::Stats::ColumnStats
+        eff_nc = if nc = zm.null_count_at(zi)
+                   rc = zm.zone_row_count(zi)
+                   if rc > 0 && nc.to_i64 >= rc
+                     2_i64
+                   elsif nc == 0_u64
+                     0_i64
+                   else
+                     1_i64
+                   end
+                 else
+                   1_i64
+                 end
 
-        # If every row in the zone is NULL, any SQL comparison (`=`, `!=`, `<`, `<=`, `>`, `>=`)
-        # evaluates to NULL (falsy in WHERE) and can be pruned!
-        if (nc = zm.null_count_at(zi)) && (rc = zm.zone_row_count(zi)) && rc > 0 && nc.to_i64 >= rc
-          return true
-        end
+        return Arrow::Stats::ColumnStats.new(null_count: 2_i64) if eff_nc == 2_i64
 
-        cmp_min : Int32? = nil
-        cmp_max : Int32? = nil
-
+        min_v : PredicateValue = nil
+        max_v : PredicateValue = nil
         if zm.is_a?(CachedZoneMap)
-          mins = zm.mins
-          maxs = zm.maxs
-          return false unless mins && maxs
-          min_v = mins[zi]?
-          max_v = maxs[zi]?
-          return false if min_v.nil? || max_v.nil?
-          if mt = zm.min_trunc
-            return false if mt[zi]? == true
+          if (mins = zm.mins) && (maxs = zm.maxs)
+            min_ok = (mt = zm.min_trunc) ? mt[zi]? != true : true
+            max_ok = (xt = zm.max_trunc) ? xt[zi]? != true : true
+            min_v = mins[zi]? if min_ok
+            max_v = maxs[zi]? if max_ok
           end
-          if xt = zm.max_trunc
-            return false if xt[zi]? == true
-          end
-          cmp_min = Arrow::Predicate.compare_values(min_v, val)
-          cmp_max = Arrow::Predicate.compare_values(max_v, val)
         else
-          min_col = zm.min_col
-          max_col = zm.max_col
-          return false unless min_col && max_col
-          return false if min_col.null?(zi) || max_col.null?(zi)
-          if mt = zm.min_trunc
-            return false if !mt.null?(zi) && mt.raw_value(zi)
+          if (min_col = zm.min_col) && (max_col = zm.max_col)
+            min_ok = (mt = zm.min_trunc) ? (mt.null?(zi) || !mt.raw_value(zi)) : true
+            max_ok = (xt = zm.max_trunc) ? (xt.null?(zi) || !xt.raw_value(zi)) : true
+            min_v = extract_col_elem(min_col, zi) if min_ok && zi < min_col.length && !min_col.null?(zi)
+            max_v = extract_col_elem(max_col, zi) if max_ok && zi < max_col.length && !max_col.null?(zi)
           end
-          if xt = zm.max_trunc
-            return false if !xt.null?(zi) && xt.raw_value(zi)
-          end
-          cmp_min = compare_col_elem(min_col, zi, val)
-          cmp_max = compare_col_elem(max_col, zi, val)
         end
-        return false unless cmp_min && cmp_max
 
-        case op
-        when .eq?  then cmp_min > 0 || cmp_max < 0
-        when .neq? then cmp_min == 0 && cmp_max == 0
-        when .gt?  then cmp_max <= 0
-        when .gte? then cmp_max < 0
-        when .lt?  then cmp_min >= 0
-        when .lte? then cmp_min > 0
-        else            false
-        end
+        Arrow::Stats::ColumnStats.new(null_count: eff_nc, min: min_v, max: max_v)
       end
 
-      private def compare_col_elem(
-        col : Arrow::ColumnArray,
-        idx : Int32,
-        val : PredicateValue,
-      ) : Int32?
-        elem : PredicateValue = case col
-        when Arrow::Int8Array     then col.values_ptr[idx]
-        when Arrow::Int16Array    then col.values_ptr[idx]
-        when Arrow::Int32Array    then col.values_ptr[idx]
-        when Arrow::Int64Array    then col.values_ptr[idx]
-        when Arrow::UInt8Array    then col.values_ptr[idx]
-        when Arrow::UInt16Array   then col.values_ptr[idx]
-        when Arrow::UInt32Array   then col.values_ptr[idx]
-        when Arrow::UInt64Array   then col.values_ptr[idx]
-        when Arrow::Float32Array  then col.values_ptr[idx]
-        when Arrow::Float64Array  then col.values_ptr[idx]
-        when Arrow::Utf8ViewArray then col.raw_bytes(idx)
-        when Arrow::BooleanArray  then col.raw_value(idx)
-        else                           nil
+      private def extract_col_elem(col : Arrow::ColumnArray, idx : Int32) : PredicateValue
+        case col
+        when Arrow::Int8Array       then col.values_ptr[idx]
+        when Arrow::Int16Array      then col.values_ptr[idx]
+        when Arrow::Int32Array      then col.values_ptr[idx]
+        when Arrow::Int64Array      then col.values_ptr[idx]
+        when Arrow::UInt8Array      then col.values_ptr[idx]
+        when Arrow::UInt16Array     then col.values_ptr[idx]
+        when Arrow::UInt32Array     then col.values_ptr[idx]
+        when Arrow::UInt64Array     then col.values_ptr[idx]
+        when Arrow::Float32Array    then col.values_ptr[idx]
+        when Arrow::Float64Array    then col.values_ptr[idx]
+        when Arrow::Utf8ViewArray   then col.raw_bytes(idx)
+        when Arrow::BinaryViewArray then col.raw_bytes(idx)
+        when Arrow::Decimal128Array then col.values_ptr[idx]
+        when Arrow::BooleanArray    then col.raw_value(idx)
+        else                             nil
         end
-        Arrow::Predicate.compare_values(elem, val)
       end
     end
   end

@@ -6,7 +6,7 @@ require "arrow-predicate"
 require "arrow-stats"
 require "arrow-file"
 require "arrow-select"
-require "arrow-ipc"
+require "flatbuffers"
 require "object-store"
 require "./dtype"
 require "./encodings"
@@ -854,95 +854,17 @@ module Arrow
       end
 
       private def compute_min_max_scalars(col : Arrow::ColumnArray, col_dt : DType) : {VortexScalar, VortexScalar}
-        case col
-        when Arrow::Int8Array    then min_max_prim(col, Int8)
-        when Arrow::Int16Array   then min_max_prim(col, Int16)
-        when Arrow::Int32Array   then min_max_prim(col, Int32)
-        when Arrow::Int64Array   then min_max_prim(col, Int64)
-        when Arrow::UInt8Array   then min_max_prim(col, UInt8)
-        when Arrow::UInt16Array  then min_max_prim(col, UInt16)
-        when Arrow::UInt32Array  then min_max_prim(col, UInt32)
-        when Arrow::UInt64Array  then min_max_prim(col, UInt64)
-        when Arrow::Float32Array then min_max_prim(col, Float32)
-        when Arrow::Float64Array then min_max_prim(col, Float64)
-        when Arrow::BooleanArray
-          mn : Bool? = nil
-          mx : Bool? = nil
-          col.length.times do |i|
-            next if col.null?(i)
-            v = col.raw_value(i)
-            mn = v if mn.nil? || (!v && mn)
-            mx = v if mx.nil? || (v && !mx)
-          end
-          {
-            mn.nil? ? VortexScalar.null : VortexScalar.bool(mn),
-            mx.nil? ? VortexScalar.null : VortexScalar.bool(mx),
-          }
-        when Arrow::Utf8ViewArray
-          mn_b : Bytes? = nil
-          mx_b : Bytes? = nil
-          has_nulls = col.null_count > 0
-          col.length.times do |i|
-            next if has_nulls && col.null?(i)
-            s = col.raw_bytes(i)
-            mn_b = s if mn_b.nil? || cmp_bytes(s, mn_b) < 0
-            mx_b = s if mx_b.nil? || cmp_bytes(s, mx_b) > 0
-          end
-          is_bin = col_dt.tag.binary?
-          {
-            mn_b ? (is_bin ? VortexScalar.bytes(copy_b(mn_b)) : VortexScalar.utf8(String.new(mn_b))) : VortexScalar.null,
-            mx_b ? (is_bin ? VortexScalar.bytes(copy_b(mx_b)) : VortexScalar.utf8(String.new(mx_b))) : VortexScalar.null,
-          }
-        else
-          {VortexScalar.null, VortexScalar.null}
-        end
+        stats = Arrow::Stats::Collector.collect_column(col)
+        {
+          predicate_value_to_scalar(stats.min, col_dt),
+          predicate_value_to_scalar(stats.max, col_dt),
+        }
       end
 
-      private def min_max_prim(col : Arrow::PrimitiveArray(T), type : T.class) : {VortexScalar, VortexScalar} forall T
-        len = col.length
-        return {VortexScalar.null, VortexScalar.null} if len == 0
-        ptr = col.values_ptr
-        if col.null_count == 0
-          {% if T == Float32 || T == Float64 %}
-            mn : T? = nil
-            mx : T? = nil
-            len.times do |i|
-              v = ptr[i]
-              next if v.nan?
-              mn = v if mn.nil? || v < mn
-              mx = v if mx.nil? || v > mx
-            end
-            return {prim_to_scalar(mn), prim_to_scalar(mx)}
-          {% else %}
-            mn = ptr[0]
-            mx = mn
-            i = 1
-            while i < len
-              v = ptr[i]
-              mn = v if v < mn
-              mx = v if v > mx
-              i += 1
-            end
-            return {prim_to_scalar(mn), prim_to_scalar(mx)}
-          {% end %}
-        end
-        mn_n : T? = nil
-        mx_n : T? = nil
-        len.times do |i|
-          next if col.null?(i)
-          v = ptr[i]
-          if v.is_a?(Float32) || v.is_a?(Float64)
-            next if v.nan?
-          end
-          mn_n = v if mn_n.nil? || v < mn_n
-          mx_n = v if mx_n.nil? || v > mx_n
-        end
-        {prim_to_scalar(mn_n), prim_to_scalar(mx_n)}
-      end
-
-      private def prim_to_scalar(v) : VortexScalar
+      private def predicate_value_to_scalar(v : Arrow::PredicateValue, col_dt : DType) : VortexScalar
         case v
         when Nil     then VortexScalar.null
+        when Bool    then VortexScalar.bool(v)
         when Int8    then VortexScalar.int(v.to_i64)
         when Int16   then VortexScalar.int(v.to_i64)
         when Int32   then VortexScalar.int(v.to_i64)
@@ -953,6 +875,8 @@ module Arrow
         when UInt64  then VortexScalar.uint(v)
         when Float32 then VortexScalar.f32(v)
         when Float64 then VortexScalar.f64(v)
+        when String  then col_dt.tag.binary? ? VortexScalar.bytes(v.to_slice.dup) : VortexScalar.utf8(v)
+        when Bytes   then col_dt.tag.binary? ? VortexScalar.bytes(v) : VortexScalar.utf8(String.new(v))
         else              VortexScalar.null
         end
       end
@@ -1089,31 +1013,14 @@ module Arrow
         when .float32? then (a.f32_val <=> b.f32_val) || 0
         when .float64? then (a.f64_val <=> b.f64_val) || 0
         when .bool?    then (a.bool_val ? 1 : 0) <=> (b.bool_val ? 1 : 0)
-        when .string?  then cmp_bytes(a.str_val.to_slice, b.str_val.to_slice)
-        when .bytes?   then cmp_bytes(a.bytes_val, b.bytes_val)
-        else                0
+        when .string?
+          a_slice = a.str_val.to_slice
+          b_slice = b.str_val.to_slice
+          Arrow::BytesUtil.compare_raw_bytes(a_slice.to_unsafe, a_slice.size, b_slice.to_unsafe, b_slice.size)
+        when .bytes?
+          Arrow::BytesUtil.compare_raw_bytes(a.bytes_val.to_unsafe, a.bytes_val.size, b.bytes_val.to_unsafe, b.bytes_val.size)
+        else 0
         end
-      end
-
-      private def build_stats_struct_from_scalars(
-        mins : Array(VortexScalar),
-        maxs : Array(VortexScalar),
-        col_dt : DType,
-        stats_dt : DType,
-        pool : Arrow::MemoryPool,
-      ) : Arrow::StructArray
-        n = mins.size
-        max_col = scalars_to_column(maxs, col_dt, pool)
-        max_trunc = Arrow::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
-        min_col = scalars_to_column(mins, col_dt, pool)
-        min_trunc = Arrow::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
-        Arrow::StructArray.new(
-          stats_dt.field_names.dup,
-          [max_col, max_trunc, min_col, min_trunc] of Arrow::ColumnArray,
-          n,
-          nil,
-          stats_dt.to_data_type,
-        )
       end
 
       private def scalars_to_column(
@@ -1139,8 +1046,23 @@ module Arrow
         when .boolean?
           vals = Array(Bool?).new(n) { |i| scalars[i].null? ? nil : scalars[i].as_bool }
           Arrow::BooleanArray.from_nullable(vals, pool: pool)
-        when .utf8_view?, .binary_view?
+        when .utf8_view?
           builder = Arrow::Utf8ViewArrayBuilder.new(n, pool: pool)
+          begin
+            scalars.each do |s|
+              if s.null?
+                builder.append_null
+              else
+                builder.append_bytes(s.as_bytes)
+              end
+            end
+            builder.finish
+          rescue ex
+            builder.release
+            raise ex
+          end
+        when .binary_view?
+          builder = Arrow::BinaryViewArrayBuilder.new(n, pool: pool)
           begin
             scalars.each do |s|
               if s.null?
@@ -1181,19 +1103,6 @@ module Arrow
         end
         val = any_null ? Arrow::ValidityBitmap.from_bools(valid_bits, pool: pool) : nil
         Arrow::PrimitiveArray(T).new(buf, n, val, dt)
-      end
-
-      private def cmp_bytes(a : Bytes, b : Bytes) : Int32
-        lim = Math.min(a.size, b.size)
-        if lim > 0
-          c = Arrow::AlignedLibC.memcmp(a.to_unsafe.as(Void*), b.to_unsafe.as(Void*), lim.to_u64)
-          return c if c != 0
-        end
-        a.size <=> b.size
-      end
-
-      private def copy_b(src : Bytes) : Bytes
-        Bytes.new(src.size).tap { |dst| src.copy_to(dst) }
       end
 
       private def append_segment(data : Bytes, align_exp : UInt8) : UInt32
@@ -1288,10 +1197,8 @@ module Arrow
       MAX_DECOMPRESSED_SEGMENT_BYTES = 512 * 1024 * 1024
 
       private def known_io_size(io : IO) : Int64?
-        if io.is_a?(IO::Memory)
-          io.bytesize.to_i64
-        elsif io.is_a?(File)
-          io.size.to_i64
+        if io.is_a?(IO::Memory) || io.is_a?(File)
+          Arrow::File::IOUtils.io_size(io)
         elsif io.is_a?(::ObjectStore::LocalObjectStore::MmapReadIO)
           io.size
         elsif io.is_a?(::ObjectStore::RangeReadIO)
@@ -1475,34 +1382,23 @@ module Arrow
       def read_metadata(io : IO) : FileMetadata
         # Read 8-byte EOF trailer first (single tail read on RangeReadIO / S3):
         # [u16 version][u16 postscript_len]['VTXF']
-        fsize = known_io_size(io)
-        if fsize
-          raise Error.new("Vortex file too small (#{fsize} bytes)") if fsize < EOF_SIZE + 4
-        end
-        io.seek(-EOF_SIZE, IO::Seek::End)
-        trailer = Bytes.new(EOF_SIZE)
-        io.read_fully(trailer)
+        trailer, _tail_off, fsize = Arrow::File::IOUtils.read_tail(io, EOF_SIZE)
+        raise Error.new("Vortex file too small (#{fsize} bytes)") if fsize < EOF_SIZE + 4
         raise Error.new("Invalid Vortex trailing magic (expected VTXF)") unless trailer[4, 4] == MAGIC
 
         # Verify leading magic only on cheap local/in-memory IOs (avoid extra S3 range GET at offset 0).
         unless io.is_a?(::ObjectStore::RangeReadIO)
-          io.seek(0, IO::Seek::Set)
-          lead_magic = Bytes.new(4)
-          io.read_fully(lead_magic)
+          lead_magic = Arrow::File::IOUtils.read_range(io, 0_i64, 4)
           raise Error.new("Invalid Vortex leading magic (expected VTXF)") unless lead_magic == MAGIC
         end
 
         version = IO::ByteFormat::LittleEndian.decode(UInt16, trailer[0, 2])
         ps_len = IO::ByteFormat::LittleEndian.decode(UInt16, trailer[2, 2]).to_i32
-        if fsize
-          if (EOF_SIZE + ps_len).to_i64 > fsize
-            raise Error.new("Vortex postscript length #{ps_len} exceeds file size #{fsize}")
-          end
+        if (EOF_SIZE + ps_len).to_i64 > fsize
+          raise Error.new("Vortex postscript length #{ps_len} exceeds file size #{fsize}")
         end
 
-        io.seek(-(EOF_SIZE + ps_len), IO::Seek::End)
-        ps_bytes = Bytes.new(ps_len)
-        io.read_fully(ps_bytes)
+        ps_bytes = Arrow::File::IOUtils.read_range(io, fsize - (EOF_SIZE + ps_len).to_i64, ps_len)
         ps = Postscript.from_flatbuffer(ps_bytes)
 
         dtype_spec = ps.dtype || raise Error.new("Vortex file has no embedded DType segment")
@@ -1537,7 +1433,7 @@ module Arrow
         clamped_start = Math.max(start_row, 0_i64)
         clamped_end = Math.min(end_row, metadata.num_rows)
         if clamped_end <= clamped_start
-          return empty_batch(out_schema, pool)
+          return Arrow::RecordBatch.empty(out_schema, pool)
         end
 
         root = metadata.unwrap_transparent(metadata.layout)
@@ -1585,7 +1481,7 @@ module Arrow
         col_indices = projection || (0...metadata.schema.size).to_a
         out_schema = metadata.schema.project(col_indices)
         if row_count <= 0 || start_row >= metadata.num_rows
-          return empty_batch(out_schema, pool)
+          return Arrow::RecordBatch.empty(out_schema, pool)
         end
         read_range(io, metadata, start_row, start_row + row_count, col_indices, pool, preserve_dictionary: preserve_dictionary)
       end
@@ -1604,7 +1500,7 @@ module Arrow
       ) : Arrow::RecordBatch
         col_indices = projection || (0...metadata.schema.size).to_a
         out_schema = metadata.schema.project(col_indices)
-        return empty_batch(out_schema, pool) if row_indices.empty?
+        return Arrow::RecordBatch.empty(out_schema, pool) if row_indices.empty?
 
         # Validate bounds once and fast-path root StructLayout with direct column-level sparse pushdown
         root = metadata.unwrap_transparent(metadata.layout)
@@ -1912,13 +1808,8 @@ module Arrow
         return Bytes.empty if seg_len == 0
         if io.is_a?(::ObjectStore::LocalObjectStore::MmapReadIO)
           return io.slice_at(spec.offset.to_i64, seg_len)
-        elsif io.is_a?(IO::Memory)
-          return io.to_slice[spec.offset.to_i32, seg_len]
         end
-        io.seek(spec.offset.to_i64, IO::Seek::Set)
-        buf = Bytes.new(seg_len)
-        io.read_fully(buf)
-        buf
+        Arrow::File::IOUtils.read_range(io, spec.offset.to_i64, seg_len)
       end
 
       # Yields decoded bytes for `spec`, using a zero-copy slice directly from
@@ -2842,7 +2733,7 @@ module Arrow
               unwrapped = metadata.unwrap_transparent(child)
               batches << read_root_node_range(io, metadata, unwrapped, ls, le, col_indices, out_schema, pool, dict_cache, preserve_dictionary: preserve_dictionary, scan_ctx: scan_ctx)
             end
-            return empty_batch(out_schema, pool) if batches.empty?
+            return Arrow::RecordBatch.empty(out_schema, pool) if batches.empty?
             return batches[0] if batches.size == 1
             concat_batches(out_schema, batches, pool)
           rescue ex
@@ -2970,26 +2861,12 @@ module Arrow
           batches.each(&.release)
         end
       end
-
-      private def empty_batch(schema : Arrow::Schema, pool : Arrow::MemoryPool) : Arrow::RecordBatch
-        dtype = DType.from_schema(schema)
-        cols = Array(Arrow::ColumnArray).new(schema.size)
-        begin
-          dtype.field_dtypes.each do |fdt|
-            cols << Codec.build_empty_array(fdt, pool)
-          end
-          Arrow::RecordBatch.new(schema, cols, 0, nil)
-        rescue ex
-          cols.each(&.release)
-          raise ex
-        end
-      end
     end
 
     # Streaming chunk-by-chunk `Arrow::BatchStream` over a seekable `.vortex` `IO`.
-    # Supports column projection, zone-map-pruned chunk ranges, row limits,
-    # cancellation checks, `ReadMetrics` recording, and deterministic dictionary
-    # cache cleanup on `#close` or end-of-stream.
+    # Supports column projection, zone-map-pruned chunk ranges, chunk-level row
+    # clamping for small limits, `ReadMetrics` row-group accounting, and
+    # deterministic dictionary cache cleanup on `#close` or end-of-stream.
     class FileBatchStream
       include Arrow::BatchStream
 
@@ -3001,7 +2878,6 @@ module Arrow
       @col_indices : Array(Int32)
       @pool : Arrow::MemoryPool
       @limit : Int64?
-      @cancellation : Arrow::CancellationToken?
       @metrics : Arrow::Stats::ReadMetrics?
       @dict_cache = {} of UInt64 => Arrow::ColumnArray
       @range_idx : Int32 = 0
@@ -3016,14 +2892,12 @@ module Arrow
         @col_indices : Array(Int32),
         @pool : Arrow::MemoryPool,
         @limit : Int64? = nil,
-        @cancellation : Arrow::CancellationToken? = nil,
         @metrics : Arrow::Stats::ReadMetrics? = nil,
       )
       end
 
       def next_batch : Arrow::RecordBatch?
         return nil if @closed
-        @cancellation.try(&.check!)
 
         while @range_idx < @ranges.size
           if lim = @limit
@@ -3045,10 +2919,7 @@ module Arrow
 
           batch = Reader.read_range(@io, @metadata, rs, re, @col_indices, @pool, @dict_cache)
           @rows_emitted += batch.row_count.to_i64
-          if m = @metrics
-            m.record_row_group_read
-            m.record_rows_read(batch.row_count)
-          end
+          @metrics.try(&.record_row_group_read)
           return batch
         end
 
@@ -3088,25 +2959,19 @@ module Arrow
       def open_stream(io : IO, options : Arrow::File::ReadOptions = Arrow::File::ReadOptions.new) : Arrow::BatchStream
         options.cancellation.try(&.check!)
         meta = Reader.read_metadata(io)
+        if empty = preflight_stream(meta.schema, options)
+          return empty
+        end
+
         col_indices = options.projection || (0...meta.schema.size).to_a
         out_schema = meta.schema.project(col_indices)
-
-        if m = options.metrics
-          m.record_file_read
-        end
-
-        if (lim = options.limit) && lim <= 0_i64
-          return Arrow::EmptyBatchStream.new(out_schema)
-        end
+        options.metrics.try(&.record_files_read)
 
         ranges = meta.chunk_ranges
         return Arrow::EmptyBatchStream.new(out_schema) if ranges.empty? || meta.num_rows <= 0_i64
 
         active_ranges = if options.predicates.empty?
                           ranges
-                        elsif options.predicates.any?(&.kind.always_false?)
-                          options.metrics.try(&.record_row_groups_pruned(ranges.size))
-                          return Arrow::EmptyBatchStream.new(out_schema)
                         else
                           filter_cols = Reader.collect_zone_predicate_cols(options.predicates, meta.schema)
                           zone_maps = if filter_cols.empty?
@@ -3145,13 +3010,18 @@ module Arrow
 
         return Arrow::EmptyBatchStream.new(out_schema) if active_ranges.empty?
 
-        FileBatchStream.new(
+        inner = FileBatchStream.new(
           io,
           meta,
           out_schema,
           active_ranges,
           col_indices,
           options.pool,
+          limit: options.limit,
+          metrics: options.metrics,
+        )
+        Arrow::File::LimitedBatchStream.new(
+          inner,
           limit: options.limit,
           cancellation: options.cancellation,
           metrics: options.metrics,

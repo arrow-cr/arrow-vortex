@@ -1,4 +1,4 @@
-require "lz4"
+require "flint"
 require "sync"
 require "wait_group"
 require "./dtype"
@@ -1369,33 +1369,56 @@ module Arrow
       extend self
     end
 
-    # Thin delegation to `::Lz4` for Vortex LZ4-compressed buffers/segments.
+    # Thread-safe pooled LZ4 block codec backed by `Flint::BlockCodec` for Vortex
+    # LZ4-compressed buffers and segments (preserving 4-byte LE size-prepended framing
+    # and `Arrow::Vortex::Error` semantics).
     module Lz4Codec
       extend self
 
+      MAX_POOLED_CODECS = 32
+      @@codec_mutex = Sync::Mutex.new
+      @@codec_pool = [] of ::Flint::BlockCodec
+
+      private def with_codec(& : ::Flint::BlockCodec -> T) : T forall T
+        codec = @@codec_mutex.synchronize { @@codec_pool.pop? } || ::Flint::BlockCodec.new
+        begin
+          yield codec
+        ensure
+          @@codec_mutex.synchronize do
+            @@codec_pool << codec if @@codec_pool.size < MAX_POOLED_CODECS
+          end
+        end
+      end
+
       # Decompresses an LZ4 block with a 4-byte LE uncompressed size prefix.
       def decompress_size_prepended(src : Bytes) : Bytes
-        ::Lz4.decompress_size_prepended(src)
-      rescue ex : ::Lz4::Error
-        raise Error.new(ex.message)
+        raise Error.new("LZ4 buffer too short (#{src.size} bytes)") if src.size < 4
+        expected = IO::ByteFormat::LittleEndian.decode(UInt32, src[0, 4])
+        if expected > Int32::MAX.to_u32
+          raise Error.new("LZ4 prepended uncompressed size overflow: #{expected}")
+        end
+        return Bytes.empty if expected == 0_u32 && src.size == 4
+        decompress_block(src[4..], expected.to_i32)
       end
 
       def decompress_block(src : Bytes, expected_len : Int32) : Bytes
-        return Bytes.empty if expected_len == 0
-        ::Lz4.decompress_block(src, expected_len)
-      rescue ex : ::Lz4::Error
+        raise Error.new("Negative expected_len: #{expected_len}") if expected_len < 0
+        return Bytes.empty if expected_len == 0 && src.empty?
+        with_codec { |c| c.decompress_raw_exact(src, expected_len) }
+      rescue ex : ::Flint::Error
         raise Error.new(ex.message)
       end
 
       def compress_size_prepended(src : Bytes) : Bytes
-        ::Lz4.compress_size_prepended(src)
-      rescue ex : ::Lz4::Error
+        with_codec { |c| c.compress(src) }
+      rescue ex : ::Flint::Error
         raise Error.new(ex.message)
       end
 
       def compress_block(src : Bytes) : Bytes
-        ::Lz4.compress_block(src)
-      rescue ex : ::Lz4::Error
+        return Bytes.empty if src.empty?
+        with_codec { |c| c.compress_raw(src) }
+      rescue ex : ::Flint::Error
         raise Error.new(ex.message)
       end
     end

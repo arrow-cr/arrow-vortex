@@ -16,11 +16,17 @@ scripts:
   postinstall: make -C native
 
 dependencies:
-  lz4:
-    github: compress-cr/lz4
+  flint:
+    github: paddor/flint.cr
     branch: main
   zstd:
     github: compress-cr/zstd
+    branch: main
+  flatbuffers:
+    github: Qard/flatbuffers.cr
+    branch: main
+  protobuf:
+    github: Qard/protobuf.cr
     branch: main
   arrow-array:
     github: arrow-cr/arrow-array
@@ -36,9 +42,6 @@ dependencies:
     branch: main
   arrow-select:
     github: arrow-cr/arrow-select
-    branch: main
-  arrow-ipc:
-    github: arrow-cr/arrow-ipc
     branch: main
   object-store:
     github: object-store-cr/object-store

@@ -617,7 +617,23 @@ describe "Arrow::Vortex (vortex.dev) Columnar File Format" do
 
       c0 = Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool)
       c1 = Arrow::Int64Array.from_values([100_i64, 200_i64, 300_i64], pool: pool)
-      stats_struct = Arrow::Vortex::ZoneStatsBuilder.build_stats_struct([c0, c1] of Arrow::ColumnArray, col_dt, pool)
+      stats_dt = Arrow::Vortex::DType.struct(
+        ["max", "max_is_truncated", "min", "min_is_truncated"],
+        [col_dt.as_nullable, Arrow::Vortex::DType.bool(false), col_dt.as_nullable, Arrow::Vortex::DType.bool(false)],
+        nullable: false,
+      )
+      stats_struct = Arrow::StructArray.new(
+        stats_dt.field_names.dup,
+        [
+          Arrow::Int64Array.from_values([2_i64, 300_i64], pool: pool),
+          Arrow::BooleanArray.from_values([false, false], pool: pool),
+          Arrow::Int64Array.from_values([1_i64, 100_i64], pool: pool),
+          Arrow::BooleanArray.from_values([false, false], pool: pool),
+        ] of Arrow::ColumnArray,
+        2,
+        nil,
+        stats_dt.to_data_type,
+      )
       begin
         flat_enc = lay_reg.intern(Arrow::Vortex::LAYOUT_FLAT)
         chunked_enc = lay_reg.intern(Arrow::Vortex::LAYOUT_CHUNKED)
@@ -635,7 +651,6 @@ describe "Arrow::Vortex (vortex.dev) Columnar File Format" do
         io.write(s1_bytes)
         segments << Arrow::Vortex::SegmentSpec.new(s1_off, s1_bytes.size.to_u32, 0_u8)
 
-        stats_dt = Arrow::Vortex::ZoneLayoutMeta.legacy_min_max_dtype(col_dt)
         st_bytes = Arrow::Vortex::Codec.encode_segment(stats_struct, stats_dt, arr_reg, Arrow::Vortex::CompressionStrategy::Canonical, pool)
         st_off = io.pos.to_u64
         io.write(st_bytes)
@@ -646,7 +661,8 @@ describe "Arrow::Vortex (vortex.dev) Columnar File Format" do
           Arrow::Vortex::LayoutNode.new(flat_enc, 3_u64, segments: [1_u32]),
         ])
         stats_node = Arrow::Vortex::LayoutNode.new(flat_enc, 2_u64, segments: [2_u32])
-        legacy_meta = Arrow::Vortex::ZoneLayoutMeta.encode_legacy_min_max(0_u32)
+        # Legacy vortex.stats metadata: zone_len=0_u32 + bitset 0x18, 0x00 (Max | Min)
+        legacy_meta = Bytes[0_u8, 0_u8, 0_u8, 0_u8, 0x18_u8, 0x00_u8]
         stats_layout = Arrow::Vortex::LayoutNode.new(stats_enc, 5_u64, children: [data_node, stats_node], metadata: legacy_meta)
         wrapped_col = Arrow::Vortex::LayoutNode.new(wrapper_enc, 5_u64, children: [stats_layout])
         root_layout = Arrow::Vortex::LayoutNode.new(struct_enc, 5_u64, children: [wrapped_col])
@@ -789,7 +805,7 @@ describe "Arrow::Vortex (vortex.dev) Columnar File Format" do
       Arrow::Vortex::Reader.validate_and_decode_segment(payload, bad_comp_spec)
     end
 
-    b = Arrow::IPC::FlatBuffers::Builder.new(128)
+    b = ::FlatBuffers::Builder.new(128)
     root_off = Arrow::Vortex::ArrayNode.new(0_u16, buffers: [0_u16]).write_fb(b)
     b.start_vector(8, 1, 4)
     b.prep(4, 8)
@@ -825,18 +841,22 @@ describe "Arrow::Vortex (vortex.dev) Columnar File Format" do
       buffers = [Arrow::Vortex::BufferEntry.new(raw, 3_u8)]
       node = Arrow::Vortex::ArrayNode.new(registry.intern(Arrow::Vortex::ENC_DECIMAL), mw.to_slice, buffers: [0_u16])
       seg = Arrow::Vortex::ArraySegmentCodec.pack(node, buffers)
-      arr = Arrow::Vortex::Codec.decode_segment(seg, dec_dt, 3, registry, pool).as(Arrow::Float64Array)
+      arr = Arrow::Vortex::Codec.decode_segment(seg, dec_dt, 3, registry, pool).as(Arrow::Decimal128Array)
       begin
-        arr.to_a.should eq([123.45, -5.0, 0.0])
+        arr.precision.should eq(18_u8)
+        arr.scale.should eq(2_i8)
+        arr.to_a.should eq([12345_i128, -500_i128, 0_i128])
+        arr.format_value(0).should eq("123.45")
+        arr.format_value(1).should eq("-5.00")
       ensure
         arr.release
       end
 
       c_bufs = [Arrow::Vortex::BufferEntry.new(Arrow::Vortex::VortexScalar.from_i64(4299_i64).to_proto, 0_u8)]
       c_node = Arrow::Vortex::ArrayNode.new(registry.intern(Arrow::Vortex::ENC_CONSTANT), buffers: [0_u16])
-      c_arr = Arrow::Vortex::Codec.decode_segment(Arrow::Vortex::ArraySegmentCodec.pack(c_node, c_bufs), dec_dt, 2, registry, pool).as(Arrow::Float64Array)
+      c_arr = Arrow::Vortex::Codec.decode_segment(Arrow::Vortex::ArraySegmentCodec.pack(c_node, c_bufs), dec_dt, 2, registry, pool).as(Arrow::Decimal128Array)
       begin
-        c_arr.to_a.should eq([42.99, 42.99])
+        c_arr.to_a.should eq([4299_i128, 4299_i128])
       ensure
         c_arr.release
       end
@@ -850,15 +870,17 @@ describe "Arrow::Vortex (vortex.dev) Columnar File Format" do
         2,
         registry,
         pool,
-      ).as(Arrow::Float64Array)
+      ).as(Arrow::Decimal128Array)
       begin
         null_arr.to_a.should eq([nil, nil])
       ensure
         null_arr.release
       end
 
-      empty_dec = Arrow::Vortex::Codec.build_empty_array(dec_dt, pool)
+      empty_dec = Arrow::Vortex::Codec.build_empty_array(dec_dt, pool).as(Arrow::Decimal128Array)
       empty_dec.length.should eq(0)
+      empty_dec.precision.should eq(18_u8)
+      empty_dec.scale.should eq(2_i8)
       empty_dec.release
 
       time_ns = Arrow::Vortex::DType.extension(Arrow::Vortex::EXT_TIME, Arrow::Vortex::DType.primitive(Arrow::Vortex::PType::I64, false), Bytes[0_u8])
@@ -866,6 +888,58 @@ describe "Arrow::Vortex (vortex.dev) Columnar File Format" do
       time_ns.to_data_type.time_unit.should eq(Arrow::TimeUnit::Nanosecond)
       time_s = Arrow::Vortex::DType.extension(Arrow::Vortex::EXT_TIME, Arrow::Vortex::DType.primitive(Arrow::Vortex::PType::I32, false), Bytes[3_u8])
       time_s.to_data_type.kind.should eq(Arrow::TypeKind::Int32)
+    end
+  end
+
+  it "roundtrips BinaryView and Decimal128 columns with exact Arrow::DataType preservation and zero leaks" do
+    with_checked_pool do |pool|
+      dec_dt = Arrow::DataType.decimal128(20_u8, 4_i8)
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("bin", Arrow::DataType.binary_view, nullable: true),
+        Arrow::Field.new("amt", dec_dt, nullable: true),
+      ])
+
+      b0 = Arrow::RecordBatch.new(schema, [
+        Arrow::BinaryViewArray.from_nullable([Bytes[0_u8, 1_u8, 255_u8], nil, Bytes[0xDE_u8, 0xAD_u8, 0xBE_u8, 0xEF_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8, 0x05_u8, 0x06_u8, 0x07_u8, 0x08_u8, 0x09_u8, 0x0A_u8]], pool: pool),
+        Arrow::Decimal128Array.from_nullable([1234567890123456_i128, nil, -987654321_i128], precision: 20, scale: 4, pool: pool),
+      ] of Arrow::ColumnArray)
+      b1 = Arrow::RecordBatch.new(schema, [
+        Arrow::BinaryViewArray.from_nullable([Bytes[0xAA_u8, 0xBB_u8], Bytes[0xAA_u8, 0xBB_u8]], pool: pool),
+        Arrow::Decimal128Array.from_nullable([420000_i128, 420000_i128], precision: 20, scale: 4, pool: pool),
+      ] of Arrow::ColumnArray)
+
+      io = IO::Memory.new
+      begin
+        Arrow::Vortex::Writer.write_batches(schema, [b0, b1], io, Arrow::Vortex::WriterOptions.new(chunk_rows: 3), pool: pool)
+      ensure
+        b0.release
+        b1.release
+      end
+
+      meta = Arrow::Vortex::Reader.read_metadata(io)
+      meta.schema[0].data_type.should eq(Arrow::DataType.binary_view)
+      meta.schema[1].data_type.should eq(dec_dt)
+
+      fmt = Arrow::Vortex::Format.new
+      batches = fmt.read_all(io, Arrow::File::ReadOptions.new(pool: pool))
+      begin
+        bins = [] of Bytes?
+        amts = [] of Int128?
+        batches.each do |b|
+          bins.concat(b["bin"].as(Arrow::BinaryViewArray).to_a)
+          amts.concat(b["amt"].as(Arrow::Decimal128Array).to_a)
+        end
+        bins.should eq([
+          Bytes[0_u8, 1_u8, 255_u8],
+          nil,
+          Bytes[0xDE_u8, 0xAD_u8, 0xBE_u8, 0xEF_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8, 0x05_u8, 0x06_u8, 0x07_u8, 0x08_u8, 0x09_u8, 0x0A_u8],
+          Bytes[0xAA_u8, 0xBB_u8],
+          Bytes[0xAA_u8, 0xBB_u8],
+        ])
+        amts.should eq([1234567890123456_i128, nil, -987654321_i128, 420000_i128, 420000_i128])
+      ensure
+        batches.each(&.release)
+      end
     end
   end
 

@@ -1,101 +1,108 @@
+require "protobuf"
 require "./dtype"
 
 module Arrow
   module Vortex
-    # Lightweight Protobuf 3 wire reader/writer for Vortex 0.76 encoding & layout metadata
-    # and `vortex.scalar.ScalarValue`.
+    # Thin Protobuf 3 wire reader/writer facade delegating to `Protobuf::SliceReader`,
+    # `Protobuf::FastWriter`, and `Protobuf::Writer` (with bounds-checked varint & skip
+    # handling and `Arrow::Vortex::Error` error translation).
     module Proto
+      @[AlwaysInline]
+      def self.encode(& : ::Protobuf::FastWriterRef ->) : Bytes
+        ::Protobuf.encode_fast { |w| yield w }
+      rescue ex : ::Protobuf::Error
+        raise Error.new(ex.message)
+      end
+
       struct Reader
-        getter bytes : Bytes
-        property pos : Int32
-
-        def initialize(@bytes : Bytes, @pos : Int32 = 0)
+        def initialize(bytes : Bytes)
+          @r = ::Protobuf::SliceReader.new(bytes)
         end
 
+        @[AlwaysInline]
         def eof? : Bool
-          @pos >= @bytes.size
+          @r.eof?
         end
 
+        @[AlwaysInline]
         def read_varint : UInt64
-          res = 0_u64
-          shift = 0
-          loop do
-            raise Error.new("Unexpected EOF in protobuf varint") if @pos >= @bytes.size
-            b = @bytes[@pos]
-            @pos += 1
-            res |= ((b & 0x7F_u8).to_u64 << shift)
-            break if (b & 0x80_u8) == 0_u8
-            shift += 7
-          end
-          res
+          @r.read_varint
+        rescue ex : ::Protobuf::Error
+          raise Error.new(ex.message)
         end
 
+        @[AlwaysInline]
         def read_bool : Bool
-          read_varint != 0_u64
+          @r.read_bool
+        rescue ex : ::Protobuf::Error
+          raise Error.new(ex.message)
         end
 
+        @[AlwaysInline]
         def read_sint64 : Int64
-          u = read_varint
-          ((u >> 1).to_i64!) ^ (-(u & 1_u64).to_i64!)
+          @r.read_sint64
+        rescue ex : ::Protobuf::Error
+          raise Error.new(ex.message)
         end
 
+        @[AlwaysInline]
         def read_fixed32 : UInt32
-          raise Error.new("Unexpected EOF in protobuf fixed32") if @pos + 4 > @bytes.size
-          v = IO::ByteFormat::LittleEndian.decode(UInt32, @bytes[@pos, 4])
-          @pos += 4
-          v
+          @r.read_fixed32
+        rescue ex : ::Protobuf::Error
+          raise Error.new(ex.message)
         end
 
+        @[AlwaysInline]
         def read_fixed64 : UInt64
-          raise Error.new("Unexpected EOF in protobuf fixed64") if @pos + 8 > @bytes.size
-          v = IO::ByteFormat::LittleEndian.decode(UInt64, @bytes[@pos, 8])
-          @pos += 8
-          v
+          @r.read_fixed64
+        rescue ex : ::Protobuf::Error
+          raise Error.new(ex.message)
         end
 
+        @[AlwaysInline]
         def read_f32 : Float32
-          raise Error.new("Unexpected EOF in protobuf f32") if @pos + 4 > @bytes.size
-          v = IO::ByteFormat::LittleEndian.decode(Float32, @bytes[@pos, 4])
-          @pos += 4
-          v
+          @r.read_float
+        rescue ex : ::Protobuf::Error
+          raise Error.new(ex.message)
         end
 
+        @[AlwaysInline]
         def read_f64 : Float64
-          raise Error.new("Unexpected EOF in protobuf f64") if @pos + 8 > @bytes.size
-          v = IO::ByteFormat::LittleEndian.decode(Float64, @bytes[@pos, 8])
-          @pos += 8
-          v
+          @r.read_double
+        rescue ex : ::Protobuf::Error
+          raise Error.new(ex.message)
         end
 
+        @[AlwaysInline]
         def read_bytes : Bytes
-          len = read_varint.to_i32
-          raise Error.new("Unexpected EOF in protobuf bytes (#{len})") if @pos + len > @bytes.size
-          s = @bytes[@pos, len]
-          @pos += len
-          s
+          @r.read_slice
+        rescue ex : ::Protobuf::Error
+          raise Error.new(ex.message)
         end
 
+        @[AlwaysInline]
         def read_string : String
-          String.new(read_bytes)
+          @r.read_string
+        rescue ex : ::Protobuf::Error
+          raise Error.new(ex.message)
         end
 
-        # Reads next `{field_number, wire_type}`, or `nil` at EOF.
+        @[AlwaysInline]
         def next_tag : {Int32, Int32}?
-          return nil if eof?
-          key = read_varint
-          {(key >> 3).to_i32, (key & 0x07_u64).to_i32}
+          tag = @r.next_tag
+          tag ? {tag[0], tag[1].to_i32} : nil
+        rescue ex : ::Protobuf::Error
+          raise Error.new(ex.message)
         end
 
-        def skip(wire_type : Int32) : Nil
-          case wire_type
-          when 0 then read_varint
-          when 1 then @pos += 8
-          when 2 then read_bytes
-          when 5 then @pos += 4
-          else        raise Error.new("Unsupported protobuf wire type #{wire_type}")
-          end
+        @[AlwaysInline]
+        def skip(wire_type : Int32 | UInt8) : Nil
+          @r.skip_field(wire_type.to_u8)
+        rescue ex : ::Protobuf::Error
+          raise Error.new(ex.message)
         end
 
+        @[AlwaysInline]
         def each_field(&)
           while tag = next_tag
             yield tag[0], tag[1]
@@ -104,76 +111,46 @@ module Arrow
       end
 
       class Writer
-        @io = IO::Memory.new
+        @w = ::Protobuf::Writer.new
 
         def to_slice : Bytes
-          @io.to_slice
-        end
-
-        def write_varint(v : UInt64) : Nil
-          n = v
-          loop do
-            b = (n & 0x7F_u64).to_u8
-            n >>= 7
-            if n != 0_u64
-              @io.write_byte(b | 0x80_u8)
-            else
-              @io.write_byte(b)
-              break
-            end
-          end
-        end
-
-        def write_tag(field : Int32, wire_type : Int32) : Nil
-          write_varint(((field.to_u64 << 3) | wire_type.to_u64))
+          @w.to_slice
         end
 
         def write_u64(field : Int32, v : UInt64) : Nil
-          return if v == 0_u64
-          write_tag(field, 0)
-          write_varint(v)
+          @w.write_uint64_field(field, v)
         end
 
         def write_u64_always(field : Int32, v : UInt64) : Nil
-          write_tag(field, 0)
-          write_varint(v)
+          @w.write_uint64_field(field, v, emit_default: true)
         end
 
         def write_u32(field : Int32, v : UInt32) : Nil
-          return if v == 0_u32
-          write_tag(field, 0)
-          write_varint(v.to_u64)
+          @w.write_uint32_field(field, v)
         end
 
         def write_bool(field : Int32, v : Bool) : Nil
-          write_tag(field, 0)
-          write_varint(v ? 1_u64 : 0_u64)
+          @w.write_bool_field(field, v, emit_default: true)
         end
 
         def write_sint64(field : Int32, v : Int64) : Nil
-          write_tag(field, 0)
-          zz = ((v << 1) ^ (v >> 63)).to_u64!
-          write_varint(zz)
+          @w.write_sint64_field(field, v, emit_default: true)
         end
 
         def write_f32(field : Int32, v : Float32) : Nil
-          write_tag(field, 5)
-          @io.write_bytes(v, IO::ByteFormat::LittleEndian)
+          @w.write_float_field(field, v, emit_default: true)
         end
 
         def write_f64(field : Int32, v : Float64) : Nil
-          write_tag(field, 1)
-          @io.write_bytes(v, IO::ByteFormat::LittleEndian)
+          @w.write_double_field(field, v, emit_default: true)
         end
 
         def write_bytes(field : Int32, data : Bytes) : Nil
-          write_tag(field, 2)
-          write_varint(data.size.to_u64)
-          @io.write(data) unless data.empty?
+          @w.write_bytes_field(field, data, emit_empty: true)
         end
 
         def write_string(field : Int32, s : String) : Nil
-          write_bytes(field, s.to_slice)
+          @w.write_string_field(field, s, emit_empty: true)
         end
       end
     end
@@ -305,77 +282,76 @@ module Arrow
       end
 
       def to_proto : Bytes
-        w = Proto::Writer.new
-        case @kind
-        when .null?
-          w.write_u64_always(1, 0_u64)
-        when .bool?
-          w.write_bool(2, @bool_val)
-        when .int64?
-          w.write_sint64(3, @i64_val)
-        when .u_int64?
-          w.write_u64_always(4, @u64_val)
-        when .float32?
-          w.write_f32(5, @f32_val)
-        when .float64?
-          w.write_f64(6, @f64_val)
-        when .string?
-          w.write_string(7, @str_val)
-        when .bytes?
-          w.write_bytes(8, @bytes_val)
-        when .list?
-          lw = Proto::Writer.new
-          @list_val.each { |el| lw.write_bytes(1, el.to_proto) }
-          w.write_bytes(9, lw.to_slice)
-        when .f16?
-          w.write_u64_always(10, @u64_val)
+        Proto.encode do |w|
+          case @kind
+          when .null?
+            w.write_uint64_field(1, 0_u64, emit_default: true)
+          when .bool?
+            w.write_bool_field(2, @bool_val, emit_default: true)
+          when .int64?
+            w.write_sint64_field(3, @i64_val, emit_default: true)
+          when .u_int64?
+            w.write_uint64_field(4, @u64_val, emit_default: true)
+          when .float32?
+            w.write_float_field(5, @f32_val, emit_default: true)
+          when .float64?
+            w.write_double_field(6, @f64_val, emit_default: true)
+          when .string?
+            w.write_string_field(7, @str_val, emit_empty: true)
+          when .bytes?
+            w.write_bytes_field(8, @bytes_val, emit_empty: true)
+          when .list?
+            w.write_message(9) do |lw|
+              @list_val.each { |el| lw.write_bytes_field(1, el.to_proto, emit_empty: true) }
+            end
+          when .f16?
+            w.write_uint64_field(10, @u64_val, emit_default: true)
+          end
         end
-        w.to_slice
       end
 
       def self.from_proto(bytes : Bytes) : VortexScalar
         return VortexScalar.null if bytes.empty?
-        r = Proto::Reader.new(bytes)
+        r = ::Protobuf::SliceReader.new(bytes)
         r.each_field do |field, wire|
           case field
           when 1
             r.read_varint
             return VortexScalar.null
           when 2
-            return VortexScalar.from_bool(r.read_varint != 0_u64)
+            return VortexScalar.from_bool(r.read_bool)
           when 3
             return VortexScalar.from_i64(r.read_sint64)
           when 4
             return VortexScalar.from_u64(r.read_varint)
           when 5
-            return VortexScalar.from_f32(r.read_f32)
+            return VortexScalar.from_f32(r.read_float)
           when 6
-            return VortexScalar.from_f64(r.read_f64)
+            return VortexScalar.from_f64(r.read_double)
           when 7
             return VortexScalar.from_string(r.read_string)
           when 8
-            raw = r.read_bytes
-            copy = Bytes.new(raw.size).tap { |d| raw.copy_to(d) }
-            return VortexScalar.from_bytes(copy)
+            return VortexScalar.from_bytes(r.read_bytes)
           when 9
-            lv = r.read_bytes
+            lr = r.read_sub_reader
             items = [] of VortexScalar
-            lr = Proto::Reader.new(lv)
             lr.each_field do |lf, lw|
-              if lf == 1 && lw == 2
-                items << from_proto(lr.read_bytes)
+              if lf == 1 && lw == ::Protobuf::WIRE_LEN
+                items << from_proto(lr.read_slice)
               else
-                lr.skip(lw)
+                lr.skip_field(lw, lf)
               end
             end
             return VortexScalar.new(Kind::List, list_val: items)
           when 10
             return VortexScalar.new(Kind::F16, u64_val: r.read_varint)
           else
-            r.skip(wire)
+            r.skip_field(wire, field)
           end
         end
         VortexScalar.null
+      rescue ex : ::Protobuf::Error
+        raise Error.new(ex.message)
       end
     end
 
@@ -405,7 +381,7 @@ module Arrow
         co_len : UInt64? = nil
         co_ptype : PType? = nil
         owc : UInt64? = nil
-        r = Proto::Reader.new(bytes)
+        r = ::Protobuf::SliceReader.new(bytes)
         r.each_field do |f, w|
           case f
           when 1 then len = r.read_varint
@@ -414,10 +390,12 @@ module Arrow
           when 4 then co_len = r.read_varint
           when 5 then co_ptype = PType.from_value(r.read_varint.to_u8)
           when 6 then owc = r.read_varint
-          else        r.skip(w)
+          else        r.skip_field(w, f)
           end
         end
         new(len, offset, iptype, co_len, co_ptype, owc)
+      rescue ex : ::Protobuf::Error
+        raise Error.new(ex.message)
       end
     end
   end

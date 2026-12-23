@@ -21,7 +21,8 @@ module Arrow
       ) : Int32
     end
 
-    # Thin delegation to `::Zstd` / `::LibZstd` preserving the `Arrow::Vortex::ZstdCodec` API.
+    # Thin delegation to `::Zstd` preserving the `Arrow::Vortex::ZstdCodec` API
+    # and wrapping `::Zstd::Error` in `Arrow::Vortex::Error`.
     module ZstdCodec
       extend self
 
@@ -42,32 +43,16 @@ module Arrow
         dst_ptr : Pointer(UInt8),
         dst_cap : Int32,
         dctx : ::LibZstd::DCtx,
-        ddict : ::LibZstd::DDict? = nil,
+        ddict : ::Zstd::DDict? = nil,
       ) : Int32
         return 0 if dst_cap == 0
-        res = if dd = ddict
-                ::LibZstd.decompress_using_ddict(
-                  dctx,
-                  dst_ptr.as(Void*),
-                  LibC::SizeT.new(dst_cap),
-                  src.to_unsafe.as(Void*),
-                  LibC::SizeT.new(src.size),
-                  dd
-                )
-              else
-                ::LibZstd.decompress_dctx(
-                  dctx,
-                  dst_ptr.as(Void*),
-                  LibC::SizeT.new(dst_cap),
-                  src.to_unsafe.as(Void*),
-                  LibC::SizeT.new(src.size)
-                )
-              end
-        if ::LibZstd.is_error(res) != 0_u32
-          msg = String.new(::LibZstd.get_error_name(res))
-          raise Error.new("Zstd decompression failed: #{msg}")
+        if dd = ddict
+          ::Zstd.decompress_using_ddict_into_with_ctx(dctx, src, dd, dst_ptr, dst_cap)
+        else
+          ::Zstd.decompress_into_with_ctx(dctx, src.to_unsafe, src.size, dst_ptr, dst_cap)
         end
-        res.to_i32
+      rescue ex : ::Zstd::Error
+        raise Error.new(ex.message)
       end
 
       def decompress(src : Bytes, expected_size : Int32, dict : Bytes? = nil) : Bytes

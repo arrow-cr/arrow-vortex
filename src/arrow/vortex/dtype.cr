@@ -1,8 +1,8 @@
-require "arrow-ipc"
+require "flatbuffers"
 
 module Arrow
   module Vortex
-    alias FB = Arrow::IPC::FlatBuffers
+    alias FB = ::FlatBuffers
 
     # Vortex primitive type enum (`dtype.fbs::PType` and `dtype.proto::PType`).
     enum PType : UInt8
@@ -240,6 +240,7 @@ module Arrow
         when .float64?     then DType.primitive(PType::F64, nullable)
         when .utf8_view?   then DType.utf8(nullable)
         when .binary_view? then DType.binary(nullable)
+        when .decimal128?  then DType.decimal(dt.decimal_precision, dt.decimal_scale, nullable)
         when .date32?
           DType.extension(EXT_DATE, DType.primitive(PType::I32, nullable), Bytes[4_u8])
         when .timestamp?
@@ -283,11 +284,11 @@ module Arrow
         when .null?   then Arrow::DataType.null
         when .bool?   then Arrow::DataType.boolean
         when .utf8?   then Arrow::DataType.utf8_view
-        when .binary? then Arrow::DataType.utf8_view # BinaryView represented cleanly as Utf8View/bytes
+        when .binary? then Arrow::DataType.binary_view
         when .primitive?
           @ptype.not_nil!.to_data_type
         when .decimal?
-          Arrow::DataType.float64
+          Arrow::DataType.decimal128(@decimal_precision, @decimal_scale)
         when .list?, .fixed_size_list?
           elem = @element_dtype || DType.primitive(PType::I64, true)
           Arrow::DataType.list(elem.to_data_type)
@@ -426,7 +427,7 @@ module Arrow
         when .binary?
           DType.binary(payload.get_bool(0))
         when .struct?
-          names = read_string_vector(payload, 0)
+          names = payload.get_string_vector(0)
           dts = payload.get_table_vector(1).map { |st| read_fb(st) }
           DType.struct(names, dts, payload.get_bool(2))
         when .list?
@@ -443,19 +444,6 @@ module Arrow
           DType.extension(id, read_fb(stor_tbl), meta_copy)
         else
           raise UnsupportedError.new("Unsupported Vortex DType tag: #{tag}")
-        end
-      end
-
-      private def self.read_string_vector(t : FB::Table, slot : Int32) : Array(String)
-        info = t.vector_info(slot)
-        return [] of String unless info
-        data_pos, len = info
-        bytes = t.bytes
-        Array(String).new(len) do |i|
-          epos = data_pos + i * 4
-          str_pos = epos + t.read_u32(epos).to_i32
-          slen = t.read_u32(str_pos).to_i32
-          String.new(bytes[str_pos + 4, slen])
         end
       end
     end
