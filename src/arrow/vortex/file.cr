@@ -2,6 +2,9 @@ require "compress/zlib"
 require "sync"
 require "wait_group"
 require "arrow-array"
+require "arrow-predicate"
+require "arrow-stats"
+require "arrow-file"
 require "arrow-select"
 require "arrow-ipc"
 require "object-store"
@@ -35,6 +38,8 @@ module Arrow
 
     # Decoded `.vortex` 0.76.0 file metadata loaded from the file tail.
     class FileMetadata
+      include Arrow::File::Metadata
+
       getter version : UInt16
       getter postscript : Postscript
       getter footer : Footer
@@ -135,6 +140,14 @@ module Arrow
       end
 
       def num_chunks : Int32
+        @chunk_ranges.size
+      end
+
+      def row_count : Int64
+        @num_rows
+      end
+
+      def row_group_count : Int32
         @chunk_ranges.size
       end
 
@@ -1789,10 +1802,16 @@ module Arrow
         {active, pruned}
       end
 
-      private def collect_zone_predicate_cols(predicates : Array(ZonePredicate), schema : Arrow::Schema) : Array(Int32)
-        idxs = Set(Int32).new
-        predicates.each { |p| p.collect_columns(schema, idxs) }
-        idxs.to_a
+      def collect_zone_predicate_cols(predicates : Array(ZonePredicate), schema : Arrow::Schema) : Array(Int32)
+        names = Set(String).new
+        predicates.each { |p| p.collect_columns(names) }
+        idxs = Array(Int32).new(names.size)
+        names.each do |name|
+          if ci = schema.index_of?(name)
+            idxs << ci
+          end
+        end
+        idxs
       end
 
       # Decodes per-column zone maps (`vortex.stats` or `vortex.zoned`) for the requested
@@ -2964,6 +2983,187 @@ module Arrow
           cols.each(&.release)
           raise ex
         end
+      end
+    end
+
+    # Streaming chunk-by-chunk `Arrow::BatchStream` over a seekable `.vortex` `IO`.
+    # Supports column projection, zone-map-pruned chunk ranges, row limits,
+    # cancellation checks, `ReadMetrics` recording, and deterministic dictionary
+    # cache cleanup on `#close` or end-of-stream.
+    class FileBatchStream
+      include Arrow::BatchStream
+
+      getter schema : Arrow::Schema
+
+      @io : IO
+      @metadata : FileMetadata
+      @ranges : Array({Int64, Int64})
+      @col_indices : Array(Int32)
+      @pool : Arrow::MemoryPool
+      @limit : Int64?
+      @cancellation : Arrow::CancellationToken?
+      @metrics : Arrow::Stats::ReadMetrics?
+      @dict_cache = {} of UInt64 => Arrow::ColumnArray
+      @range_idx : Int32 = 0
+      @rows_emitted : Int64 = 0_i64
+      @closed : Bool = false
+
+      def initialize(
+        @io : IO,
+        @metadata : FileMetadata,
+        @schema : Arrow::Schema,
+        @ranges : Array({Int64, Int64}),
+        @col_indices : Array(Int32),
+        @pool : Arrow::MemoryPool,
+        @limit : Int64? = nil,
+        @cancellation : Arrow::CancellationToken? = nil,
+        @metrics : Arrow::Stats::ReadMetrics? = nil,
+      )
+      end
+
+      def next_batch : Arrow::RecordBatch?
+        return nil if @closed
+        @cancellation.try(&.check!)
+
+        while @range_idx < @ranges.size
+          if lim = @limit
+            remaining = lim - @rows_emitted
+            if remaining <= 0_i64
+              close
+              return nil
+            end
+          else
+            remaining = nil
+          end
+
+          rs, re = @ranges[@range_idx]
+          @range_idx += 1
+          if rem = remaining
+            re = Math.min(re, rs + rem)
+          end
+          next if re <= rs
+
+          batch = Reader.read_range(@io, @metadata, rs, re, @col_indices, @pool, @dict_cache)
+          @rows_emitted += batch.row_count.to_i64
+          if m = @metrics
+            m.record_row_group_read
+            m.record_rows_read(batch.row_count)
+          end
+          return batch
+        end
+
+        close
+        nil
+      end
+
+      def close : Nil
+        return if @closed
+        @closed = true
+        @dict_cache.each_value(&.release)
+        @dict_cache.clear
+      end
+    end
+
+    # Uniform `Arrow::File::Format` implementation for Vortex (`.vortex`, `.vtx`) files.
+    class Format
+      include Arrow::File::Format
+
+      getter writer_options : WriterOptions
+
+      def initialize(@writer_options : WriterOptions = WriterOptions.new)
+      end
+
+      def name : String
+        "vortex"
+      end
+
+      def file_extensions : Array(String)
+        [".vortex", ".vtx"]
+      end
+
+      def read_metadata(io : IO) : FileMetadata
+        Reader.read_metadata(io)
+      end
+
+      def open_stream(io : IO, options : Arrow::File::ReadOptions = Arrow::File::ReadOptions.new) : Arrow::BatchStream
+        options.cancellation.try(&.check!)
+        meta = Reader.read_metadata(io)
+        col_indices = options.projection || (0...meta.schema.size).to_a
+        out_schema = meta.schema.project(col_indices)
+
+        if m = options.metrics
+          m.record_file_read
+        end
+
+        if (lim = options.limit) && lim <= 0_i64
+          return Arrow::EmptyBatchStream.new(out_schema)
+        end
+
+        ranges = meta.chunk_ranges
+        return Arrow::EmptyBatchStream.new(out_schema) if ranges.empty? || meta.num_rows <= 0_i64
+
+        active_ranges = if options.predicates.empty?
+                          ranges
+                        elsif options.predicates.any?(&.kind.always_false?)
+                          options.metrics.try(&.record_row_groups_pruned(ranges.size))
+                          return Arrow::EmptyBatchStream.new(out_schema)
+                        else
+                          filter_cols = Reader.collect_zone_predicate_cols(options.predicates, meta.schema)
+                          zone_maps = if filter_cols.empty?
+                                        {} of Int32 => CachedZoneMap
+                                      else
+                                        found, missing = meta.lookup_cached_zone_maps(filter_cols)
+                                        unless missing.empty?
+                                          fresh = {} of Int32 => CachedZoneMap
+                                          raw_maps = Reader.load_zone_maps(io, meta, missing, options.pool)
+                                          begin
+                                            raw_maps.each do |ci, zm|
+                                              cz = zm.to_cached
+                                              fresh[ci] = cz
+                                              found[ci] = cz
+                                            end
+                                          ensure
+                                            raw_maps.each_value(&.release)
+                                          end
+                                          meta.store_cached_zone_maps(missing, fresh)
+                                        end
+                                        found
+                                      end
+
+                          kept = Array({Int64, Int64}).new(ranges.size)
+                          pruned = 0
+                          ranges.each do |(rs, re)|
+                            if ZonePruner.can_prune_range?(rs, re, zone_maps, meta.schema, options.predicates)
+                              pruned += 1
+                            else
+                              kept << {rs, re}
+                            end
+                          end
+                          options.metrics.try { |m| m.record_row_groups_pruned(pruned) if pruned > 0 }
+                          kept
+                        end
+
+        return Arrow::EmptyBatchStream.new(out_schema) if active_ranges.empty?
+
+        FileBatchStream.new(
+          io,
+          meta,
+          out_schema,
+          active_ranges,
+          col_indices,
+          options.pool,
+          limit: options.limit,
+          cancellation: options.cancellation,
+          metrics: options.metrics,
+        )
+      end
+
+      def write_batches(io : IO, schema : Arrow::Schema, batches : Array(Arrow::RecordBatch)) : Nil
+        Writer.write_batches(schema, batches, io, @writer_options)
+      end
+
+      def write_stream(io : IO, stream : Arrow::BatchStream) : Int64
+        Writer.write_stream(stream, io, options: @writer_options)
       end
     end
   end

@@ -1,5 +1,6 @@
 require "sync"
 require "arrow-ipc"
+require "arrow-predicate"
 require "./proto"
 require "./dtype"
 require "./encodings"
@@ -891,129 +892,14 @@ module Arrow
       end
     end
 
-    enum PredicateOp : UInt8
-      Eq
-      Neq
-      Lt
-      Lte
-      Gt
-      Gte
-    end
+    alias PredicateOp = Arrow::PredicateOp
+    alias PredicateValue = Arrow::PredicateValue
+    alias ZonePredicate = Arrow::Predicate
 
-    alias PredicateValue = Bool | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Float32 | Float64 | String | Bytes
-
-    # Standalone Arrow/Vortex zone-map pruning predicate supporting comparisons,
-    # IN / NOT IN lists, IS NULL / IS NOT NULL, and AND / OR / NOT boolean
-    # combinators with zero query-engine coupling.
-    class ZonePredicate
-      enum Kind : UInt8
-        Compare
-        InList
-        IsNull
-        And
-        Or
-        Not
-        AlwaysFalse
-      end
-
-      getter kind : Kind
-      getter column : String
-      getter op : PredicateOp
-      getter value : PredicateValue?
-      getter values : Array(PredicateValue)?
-      getter? negated : Bool
-      getter left : ZonePredicate?
-      getter right : ZonePredicate?
-
-      def initialize(
-        @kind : Kind,
-        @column : String = "",
-        @op : PredicateOp = PredicateOp::Eq,
-        @value : PredicateValue? = nil,
-        @values : Array(PredicateValue)? = nil,
-        @negated : Bool = false,
-        @left : ZonePredicate? = nil,
-        @right : ZonePredicate? = nil,
-      )
-      end
-
-      def self.eq(column : String, value : PredicateValue) : ZonePredicate
-        new(Kind::Compare, column: column, op: PredicateOp::Eq, value: value)
-      end
-
-      def self.neq(column : String, value : PredicateValue) : ZonePredicate
-        new(Kind::Compare, column: column, op: PredicateOp::Neq, value: value)
-      end
-
-      def self.lt(column : String, value : PredicateValue) : ZonePredicate
-        new(Kind::Compare, column: column, op: PredicateOp::Lt, value: value)
-      end
-
-      def self.lte(column : String, value : PredicateValue) : ZonePredicate
-        new(Kind::Compare, column: column, op: PredicateOp::Lte, value: value)
-      end
-
-      def self.gt(column : String, value : PredicateValue) : ZonePredicate
-        new(Kind::Compare, column: column, op: PredicateOp::Gt, value: value)
-      end
-
-      def self.gte(column : String, value : PredicateValue) : ZonePredicate
-        new(Kind::Compare, column: column, op: PredicateOp::Gte, value: value)
-      end
-
-      def self.in_list(column : String, values : Enumerable(PredicateValue), negated : Bool = false) : ZonePredicate
-        list = Array(PredicateValue).new
-        values.each { |v| list << v }
-        new(Kind::InList, column: column, values: list, negated: negated)
-      end
-
-      def self.not_in_list(column : String, values : Enumerable(PredicateValue)) : ZonePredicate
-        in_list(column, values, negated: true)
-      end
-
-      def self.is_null(column : String) : ZonePredicate
-        new(Kind::IsNull, column: column, negated: false)
-      end
-
-      def self.is_not_null(column : String) : ZonePredicate
-        new(Kind::IsNull, column: column, negated: true)
-      end
-
-      def self.and(left : ZonePredicate, right : ZonePredicate) : ZonePredicate
-        new(Kind::And, left: left, right: right)
-      end
-
-      def self.or(left : ZonePredicate, right : ZonePredicate) : ZonePredicate
-        new(Kind::Or, left: left, right: right)
-      end
-
-      def self.not(inner : ZonePredicate) : ZonePredicate
-        new(Kind::Not, left: inner)
-      end
-
-      def self.always_false : ZonePredicate
-        new(Kind::AlwaysFalse)
-      end
-
-      def collect_columns(schema : Arrow::Schema, out_set : Set(Int32)) : Nil
-        case @kind
-        when .compare?, .in_list?, .is_null?
-          if ci = schema.index_of?(@column)
-            out_set << ci
-          end
-        when .and?, .or?
-          @left.try(&.collect_columns(schema, out_set))
-          @right.try(&.collect_columns(schema, out_set))
-        when .not?
-          @left.try(&.collect_columns(schema, out_set))
-        end
-      end
-    end
-
-    # Evaluates `ZonePredicate`s against per-column `ColumnZoneMap` / `CachedZoneMap`
-    # min/max/null_count statistics to prune row ranges that provably contain zero matching rows.
-    # Supports `AND`, `OR`, `NOT`, `=`, `!=`, `<`, `<=`, `>`, `>=`, `IN`, `NOT IN`,
-    # `IS NULL`, `IS NOT NULL`, and `AlwaysFalse`.
+    # Evaluates `ZonePredicate` (`Arrow::Predicate`)s against per-column `ColumnZoneMap` /
+    # `CachedZoneMap` min/max/null_count statistics to prune row ranges that provably contain
+    # zero matching rows. Supports `AND`, `OR`, `NOT`, `=`, `!=`, `<`, `<=`, `>`, `>=`, `IN`,
+    # `NOT IN`, `IS NULL`, `IS NOT NULL`, and `AlwaysFalse`.
     module ZonePruner
       extend self
 
@@ -1042,40 +928,24 @@ module Arrow
           inner = pred.left || return false
           prune_for_not_pred?(range_start, range_end, zone_maps, schema, inner)
         when .is_null?
-          col_idx = schema.index_of?(pred.column) || return false
-          zm = zone_maps[col_idx]? || return false
-          all_overlapping_zones_pruned?(range_start, range_end, zm) do |zi|
-            nc = zm.null_count_at(zi)
-            if nc
-              if pred.negated?
-                # IS NOT NULL: prune if every row in zone is null
-                rc = zm.zone_row_count(zi)
-                rc > 0 && nc.to_i64 >= rc
-              else
-                # IS NULL: prune if zero nulls in zone
-                nc == 0_u64
-              end
-            else
-              false
-            end
-          end
+          prune_is_null?(range_start, range_end, zone_maps, schema, pred.column, negated: pred.negated?)
+        when .is_not_null?
+          prune_is_null?(range_start, range_end, zone_maps, schema, pred.column, negated: !pred.negated?)
         when .in_list?
           vals = pred.values
           if pred.negated?
             return false if vals.nil? || vals.empty?
             col_idx = schema.index_of?(pred.column) || return false
             zm = zone_maps[col_idx]? || return false
-            dt = schema[col_idx].data_type
             all_overlapping_zones_pruned?(range_start, range_end, zm) do |zi|
-              vals.any? { |v| zone_pruned?(zm, zi, dt, PredicateOp::Neq, v) }
+              vals.any? { |v| !v.nil? && zone_pruned?(zm, zi, PredicateOp::Neq, v) }
             end
           else
             return true if vals.nil? || vals.empty?
             col_idx = schema.index_of?(pred.column) || return false
             zm = zone_maps[col_idx]? || return false
-            dt = schema[col_idx].data_type
             all_overlapping_zones_pruned?(range_start, range_end, zm) do |zi|
-              vals.all? { |v| zone_pruned?(zm, zi, dt, PredicateOp::Eq, v) }
+              vals.all? { |v| v.nil? || zone_pruned?(zm, zi, PredicateOp::Eq, v) }
             end
           end
         when .and?
@@ -1095,12 +965,37 @@ module Arrow
           return false if val.nil?
           col_idx = schema.index_of?(pred.column) || return false
           zm = zone_maps[col_idx]? || return false
-          dt = schema[col_idx].data_type
           all_overlapping_zones_pruned?(range_start, range_end, zm) do |zi|
-            zone_pruned?(zm, zi, dt, pred.op, val)
+            zone_pruned?(zm, zi, pred.op, val)
           end
         else
           false
+        end
+      end
+
+      private def prune_is_null?(
+        range_start : Int64,
+        range_end : Int64,
+        zone_maps : Hash(Int32, T),
+        schema : Arrow::Schema,
+        column : String,
+        negated : Bool,
+      ) : Bool forall T
+        col_idx = schema.index_of?(column) || return false
+        zm = zone_maps[col_idx]? || return false
+        all_overlapping_zones_pruned?(range_start, range_end, zm) do |zi|
+          if nc = zm.null_count_at(zi)
+            if negated
+              # IS NOT NULL: prune if every row in zone is null
+              rc = zm.zone_row_count(zi)
+              rc > 0 && nc.to_i64 >= rc
+            else
+              # IS NULL: prune if zero nulls in zone
+              nc == 0_u64
+            end
+          else
+            false
+          end
         end
       end
 
@@ -1112,12 +1007,15 @@ module Arrow
         inner : ZonePredicate,
       ) : Bool forall T
         case inner.kind
+        when .always_false?
+          false
         when .not?
           inner_left = inner.left || return false
           prune_for_pred?(range_start, range_end, zone_maps, schema, inner_left)
         when .is_null?
-          flipped = ZonePredicate.new(ZonePredicate::Kind::IsNull, column: inner.column, negated: !inner.negated?)
-          prune_for_pred?(range_start, range_end, zone_maps, schema, flipped)
+          prune_is_null?(range_start, range_end, zone_maps, schema, inner.column, negated: !inner.negated?)
+        when .is_not_null?
+          prune_is_null?(range_start, range_end, zone_maps, schema, inner.column, negated: inner.negated?)
         when .in_list?
           flipped = ZonePredicate.new(ZonePredicate::Kind::InList, column: inner.column, values: inner.values, negated: !inner.negated?)
           prune_for_pred?(range_start, range_end, zone_maps, schema, flipped)
@@ -1136,8 +1034,7 @@ module Arrow
           prune_for_not_pred?(range_start, range_end, zone_maps, schema, l) ||
             prune_for_not_pred?(range_start, range_end, zone_maps, schema, r)
         when .compare?
-          neg_op = negate_op(inner.op)
-          flipped = ZonePredicate.new(ZonePredicate::Kind::Compare, column: inner.column, op: neg_op, value: inner.value)
+          flipped = ZonePredicate.new(ZonePredicate::Kind::Compare, column: inner.column, op: inner.op.negate, value: inner.value)
           prune_for_pred?(range_start, range_end, zone_maps, schema, flipped)
         else
           false
@@ -1173,10 +1070,11 @@ module Arrow
       private def zone_pruned?(
         zm : ColumnZoneMap | CachedZoneMap,
         zi : Int32,
-        dt : Arrow::DataType,
         op : PredicateOp,
         val : PredicateValue,
       ) : Bool
+        return false if val.nil?
+
         # If every row in the zone is NULL, any SQL comparison (`=`, `!=`, `<`, `<=`, `>`, `>=`)
         # evaluates to NULL (falsy in WHERE) and can be pruned!
         if (nc = zm.null_count_at(zi)) && (rc = zm.zone_row_count(zi)) && rc > 0 && nc.to_i64 >= rc
@@ -1192,15 +1090,15 @@ module Arrow
           return false unless mins && maxs
           min_v = mins[zi]?
           max_v = maxs[zi]?
-          return false unless min_v && max_v
+          return false if min_v.nil? || max_v.nil?
           if mt = zm.min_trunc
             return false if mt[zi]? == true
           end
           if xt = zm.max_trunc
             return false if xt[zi]? == true
           end
-          cmp_min = compare_cached_bound(min_v, val)
-          cmp_max = compare_cached_bound(max_v, val)
+          cmp_min = Arrow::Predicate.compare_values(min_v, val)
+          cmp_max = Arrow::Predicate.compare_values(max_v, val)
         else
           min_col = zm.min_col
           max_col = zm.max_col
@@ -1212,8 +1110,8 @@ module Arrow
           if xt = zm.max_trunc
             return false if !xt.null?(zi) && xt.raw_value(zi)
           end
-          cmp_min = compare_col_elem(min_col, zi, dt, val)
-          cmp_max = compare_col_elem(max_col, zi, dt, val)
+          cmp_min = compare_col_elem(min_col, zi, val)
+          cmp_max = compare_col_elem(max_col, zi, val)
         end
         return false unless cmp_min && cmp_max
 
@@ -1228,116 +1126,27 @@ module Arrow
         end
       end
 
-      private def compare_signed(bv : Int64, val : PredicateValue) : Int32?
-        case val
-        when Int8, Int16, Int32, Int64
-          bv <=> val.to_i64
-        when UInt8, UInt16, UInt32
-          bv <=> val.to_i64
-        when UInt64
-          val > Int64::MAX.to_u64 ? -1 : (bv <=> val.to_i64)
-        else
-          nil
-        end
-      end
-
-      private def compare_unsigned(bv : UInt64, val : PredicateValue) : Int32?
-        case val
-        when UInt8, UInt16, UInt32, UInt64
-          bv <=> val.to_u64
-        when Int8, Int16, Int32, Int64
-          val < 0 ? 1 : (bv <=> val.to_u64)
-        else
-          nil
-        end
-      end
-
-      private def compare_float(bv : Float64, val : PredicateValue) : Int32?
-        case val
-        when Float32, Float64
-          fv = val.to_f64
-          return nil if fv.nan? || bv.nan?
-          bv <=> fv
-        when Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64
-          return nil if bv.nan?
-          bv <=> val.to_f64
-        else
-          nil
-        end
-      end
-
-      private def compare_bytes(a : Bytes, b : Bytes) : Int32
-        lim = Math.min(a.size, b.size)
-        lim.times do |i|
-          d = a[i].to_i32 - b[i].to_i32
-          return d if d != 0
-        end
-        a.size <=> b.size
-      end
-
-      private def compare_cached_bound(bound : CachedZoneBound, val : PredicateValue) : Int32?
-        case bv = bound
-        when Int64
-          compare_signed(bv, val)
-        when UInt64
-          compare_unsigned(bv, val)
-        when Float64
-          compare_float(bv, val)
-        when String
-          case val
-          when String then bv <=> val
-          when Bytes  then compare_bytes(bv.to_slice, val)
-          else             nil
-          end
-        when Bool
-          val.is_a?(Bool) ? ((bv ? 1 : 0) <=> (val ? 1 : 0)) : nil
-        else
-          nil
-        end
-      end
-
-      private def negate_op(op : PredicateOp) : PredicateOp
-        case op
-        when .eq?  then PredicateOp::Neq
-        when .neq? then PredicateOp::Eq
-        when .lt?  then PredicateOp::Gte
-        when .lte? then PredicateOp::Gt
-        when .gt?  then PredicateOp::Lte
-        when .gte? then PredicateOp::Lt
-        else            PredicateOp::Eq
-        end
-      end
-
       private def compare_col_elem(
         col : Arrow::ColumnArray,
         idx : Int32,
-        dt : Arrow::DataType,
         val : PredicateValue,
       ) : Int32?
-        case col
-        when Arrow::Int8Array   then compare_signed(col.values_ptr[idx].to_i64, val)
-        when Arrow::Int16Array  then compare_signed(col.values_ptr[idx].to_i64, val)
-        when Arrow::Int32Array  then compare_signed(col.values_ptr[idx].to_i64, val)
-        when Arrow::Int64Array  then compare_signed(col.values_ptr[idx], val)
-        when Arrow::UInt8Array  then compare_unsigned(col.values_ptr[idx].to_u64, val)
-        when Arrow::UInt16Array then compare_unsigned(col.values_ptr[idx].to_u64, val)
-        when Arrow::UInt32Array then compare_unsigned(col.values_ptr[idx].to_u64, val)
-        when Arrow::UInt64Array then compare_unsigned(col.values_ptr[idx], val)
-        when Arrow::Float32Array
-          compare_float(col.values_ptr[idx].to_f64, val)
-        when Arrow::Float64Array
-          compare_float(col.values_ptr[idx], val)
-        when Arrow::Utf8ViewArray
-          case val
-          when String then compare_bytes(col.raw_bytes(idx), val.to_slice)
-          when Bytes  then compare_bytes(col.raw_bytes(idx), val)
-          else             nil
-          end
-        when Arrow::BooleanArray
-          val.is_a?(Bool) ? ((col.raw_value(idx) ? 1 : 0) <=> (val ? 1 : 0)) : nil
-        else
-          nil
+        elem : PredicateValue = case col
+        when Arrow::Int8Array     then col.values_ptr[idx]
+        when Arrow::Int16Array    then col.values_ptr[idx]
+        when Arrow::Int32Array    then col.values_ptr[idx]
+        when Arrow::Int64Array    then col.values_ptr[idx]
+        when Arrow::UInt8Array    then col.values_ptr[idx]
+        when Arrow::UInt16Array   then col.values_ptr[idx]
+        when Arrow::UInt32Array   then col.values_ptr[idx]
+        when Arrow::UInt64Array   then col.values_ptr[idx]
+        when Arrow::Float32Array  then col.values_ptr[idx]
+        when Arrow::Float64Array  then col.values_ptr[idx]
+        when Arrow::Utf8ViewArray then col.raw_bytes(idx)
+        when Arrow::BooleanArray  then col.raw_value(idx)
+        else                           nil
         end
+        Arrow::Predicate.compare_values(elem, val)
       end
     end
   end

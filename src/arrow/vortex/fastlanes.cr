@@ -1,3 +1,4 @@
+require "lz4"
 require "sync"
 require "wait_group"
 require "./dtype"
@@ -1368,71 +1369,34 @@ module Arrow
       extend self
     end
 
-    # Pure-Crystal LZ4 block decompressor for Vortex LZ4-compressed buffers/segments.
+    # Thin delegation to `::Lz4` for Vortex LZ4-compressed buffers/segments.
     module Lz4Codec
       extend self
 
       # Decompresses an LZ4 block with a 4-byte LE uncompressed size prefix.
       def decompress_size_prepended(src : Bytes) : Bytes
-        raise Error.new("LZ4 buffer too short (#{src.size} bytes)") if src.size < 4
-        expected = IO::ByteFormat::LittleEndian.decode(UInt32, src[0, 4]).to_i32
-        decompress_block(src[4..], expected)
+        ::Lz4.decompress_size_prepended(src)
+      rescue ex : ::Lz4::Error
+        raise Error.new(ex.message)
       end
 
       def decompress_block(src : Bytes, expected_len : Int32) : Bytes
         return Bytes.empty if expected_len == 0
-        dst = Bytes.new(expected_len)
-        ip = 0
-        op = 0
-        ilen = src.size
+        ::Lz4.decompress_block(src, expected_len)
+      rescue ex : ::Lz4::Error
+        raise Error.new(ex.message)
+      end
 
-        while ip < ilen
-          token = src[ip].to_i32
-          ip += 1
+      def compress_size_prepended(src : Bytes) : Bytes
+        ::Lz4.compress_size_prepended(src)
+      rescue ex : ::Lz4::Error
+        raise Error.new(ex.message)
+      end
 
-          lit_len = token >> 4
-          if lit_len == 15
-            loop do
-              raise Error.new("Truncated LZ4 literal length") if ip >= ilen
-              b = src[ip].to_i32
-              ip += 1
-              lit_len += b
-              break if b < 255
-            end
-          end
-
-          raise Error.new("LZ4 literal overrun") if ip + lit_len > ilen || op + lit_len > expected_len
-          src[ip, lit_len].copy_to(dst[op, lit_len]) if lit_len > 0
-          ip += lit_len
-          op += lit_len
-
-          break if ip >= ilen
-
-          raise Error.new("Truncated LZ4 match offset") if ip + 2 > ilen
-          offset = src[ip].to_i32 | (src[ip + 1].to_i32 << 8)
-          ip += 2
-          raise Error.new("Invalid LZ4 match offset 0") if offset == 0 || offset > op
-
-          match_len = (token & 0x0F) + 4
-          if (token & 0x0F) == 15
-            loop do
-              raise Error.new("Truncated LZ4 match length") if ip >= ilen
-              b = src[ip].to_i32
-              ip += 1
-              match_len += b
-              break if b < 255
-            end
-          end
-
-          raise Error.new("LZ4 match overrun") if op + match_len > expected_len
-          match_pos = op - offset
-          match_len.times do |k|
-            dst[op + k] = dst[match_pos + k]
-          end
-          op += match_len
-        end
-
-        dst[0, op]
+      def compress_block(src : Bytes) : Bytes
+        ::Lz4.compress_block(src)
+      rescue ex : ::Lz4::Error
+        raise Error.new(ex.message)
       end
     end
 

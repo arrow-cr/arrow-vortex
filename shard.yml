@@ -16,8 +16,23 @@ scripts:
   postinstall: make -C native
 
 dependencies:
+  lz4:
+    github: compress-cr/lz4
+    branch: main
+  zstd:
+    github: compress-cr/zstd
+    branch: main
   arrow-array:
     github: arrow-cr/arrow-array
+    branch: main
+  arrow-predicate:
+    github: arrow-cr/arrow-predicate
+    branch: main
+  arrow-stats:
+    github: arrow-cr/arrow-stats
+    branch: main
+  arrow-file:
+    github: arrow-cr/arrow-file
     branch: main
   arrow-select:
     github: arrow-cr/arrow-select

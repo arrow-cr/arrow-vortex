@@ -1580,6 +1580,169 @@ describe "Arrow::Vortex (vortex.dev) Columnar File Format" do
       pool.used_bytes.should eq(0_i64)
     end
   end
+
+  it "implements Arrow::File::Format & Arrow::File::Metadata via Arrow::File::Registry with projection, Arrow::Predicate pushdown, limits, metrics, and zero pool leaks" do
+    with_checked_pool do |pool|
+      vortex_fmt = Arrow::Vortex::Format.new(
+        Arrow::Vortex::WriterOptions.new(chunk_rows: 3, strategy: Arrow::Vortex::CompressionStrategy::Auto)
+      )
+      reg = Arrow::File::Registry.new
+      reg.register(vortex_fmt)
+
+      reg.names.should eq(["vortex"])
+      reg.for_name?("vortex").should eq(vortex_fmt)
+      reg.for_name?("VORTEX").should eq(vortex_fmt)
+      reg.for_path?("/data/events.vortex").should eq(vortex_fmt)
+      reg.for_path?("s3://bucket/part-0.vtx?versionId=1").should eq(vortex_fmt)
+
+      fmt : Arrow::File::Format = reg.for_path?("table/part-0.vortex").not_nil!
+
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("score", Arrow::DataType.float64, nullable: true),
+        Arrow::Field.new("tag", Arrow::DataType.utf8_view, nullable: true),
+      ])
+
+      # 3 chunks of 3 rows each:
+      # chunk 0: id=[1,2,3],   score=[10.0, 20.0, 30.0],   tag=[nil, nil, nil]
+      # chunk 1: id=[4,5,6],   score=[100.0, 150.0, 200.0], tag=["a", nil, "b"]
+      # chunk 2: id=[7,8,9],   score=[500.0, 600.0, 700.0], tag=["x", "y", "z"]
+      b0 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool),
+        Arrow::Float64Array.from_nullable([10.0, 20.0, 30.0], pool: pool),
+        Arrow::Utf8ViewArray.from_nullable([nil, nil, nil], pool: pool),
+      ] of Arrow::ColumnArray)
+      b1 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([4_i64, 5_i64, 6_i64], pool: pool),
+        Arrow::Float64Array.from_nullable([100.0, 150.0, 200.0], pool: pool),
+        Arrow::Utf8ViewArray.from_nullable(["a", nil, "b"], pool: pool),
+      ] of Arrow::ColumnArray)
+      b2 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([7_i64, 8_i64, 9_i64], pool: pool),
+        Arrow::Float64Array.from_nullable([500.0, 600.0, 700.0], pool: pool),
+        Arrow::Utf8ViewArray.from_nullable(["x", "y", "z"], pool: pool),
+      ] of Arrow::ColumnArray)
+
+      io = IO::Memory.new
+      written = fmt.write_stream(io, Arrow::ArrayBatchStream.new(schema, [b0, b1, b2]))
+      written.should eq(9_i64)
+      pool.used_bytes.should eq(0_i64)
+
+      meta : Arrow::File::Metadata = fmt.read_metadata(io)
+      meta.schema.column_names.should eq(["id", "score", "tag"])
+      meta.row_count.should eq(9_i64)
+      meta.row_group_count.should eq(3)
+
+      # 1. Projection + Arrow::Predicate range pushdown + ReadMetrics
+      metrics = Arrow::Stats::ReadMetrics.new
+      opts = Arrow::File::ReadOptions.new(
+        projection: [0, 2],
+        predicates: [Arrow::Predicate.gt("score", 250.0)],
+        pool: pool,
+        metrics: metrics,
+      )
+      batches = fmt.read_all(io, opts)
+      begin
+        batches.size.should eq(1)
+        batches[0].schema.column_names.should eq(["id", "tag"])
+        batches[0]["id"].as(Arrow::Int64Array).to_a.should eq([7_i64, 8_i64, 9_i64])
+        batches[0]["tag"].as(Arrow::Utf8ViewArray).to_a.should eq(["x", "y", "z"])
+        metrics.files_read.should eq(1_i64)
+        metrics.row_groups_pruned.should eq(2_i64)
+        metrics.row_groups_read.should eq(1_i64)
+        metrics.rows_read.should eq(3_i64)
+      ensure
+        batches.each(&.release)
+      end
+
+      # 2. Arrow::Predicate::Kind::IsNotNull and NOT(IsNotNull) pushdown
+      nn_metrics = Arrow::Stats::ReadMetrics.new
+      nn_batches = fmt.read_all(io, Arrow::File::ReadOptions.new(
+        projection: [0],
+        predicates: [Arrow::Predicate.is_not_null("tag")],
+        pool: pool,
+        metrics: nn_metrics,
+      ))
+      begin
+        nn_metrics.row_groups_pruned.should eq(1_i64)
+        nn_batches.size.should eq(2)
+        nn_batches[0]["id"].as(Arrow::Int64Array).to_a.should eq([4_i64, 5_i64, 6_i64])
+        nn_batches[1]["id"].as(Arrow::Int64Array).to_a.should eq([7_i64, 8_i64, 9_i64])
+      ensure
+        nn_batches.each(&.release)
+      end
+
+      not_nn_metrics = Arrow::Stats::ReadMetrics.new
+      not_nn_batches = fmt.read_all(io, Arrow::File::ReadOptions.new(
+        projection: [0],
+        predicates: [Arrow::Predicate.not(Arrow::Predicate.is_not_null("tag"))],
+        pool: pool,
+        metrics: not_nn_metrics,
+      ))
+      begin
+        not_nn_metrics.row_groups_pruned.should eq(1_i64)
+        not_nn_batches.size.should eq(2)
+        not_nn_batches[0]["id"].as(Arrow::Int64Array).to_a.should eq([1_i64, 2_i64, 3_i64])
+        not_nn_batches[1]["id"].as(Arrow::Int64Array).to_a.should eq([4_i64, 5_i64, 6_i64])
+      ensure
+        not_nn_batches.each(&.release)
+      end
+
+      # 3. Limit + streaming via open_stream
+      lim_batches = fmt.read_all(io, Arrow::File::ReadOptions.new(
+        projection: [0],
+        limit: 4_i64,
+        pool: pool,
+      ))
+      begin
+        ids = [] of Int64?
+        lim_batches.each { |b| ids.concat(b["id"].as(Arrow::Int64Array).to_a) }
+        ids.should eq([1_i64, 2_i64, 3_i64, 4_i64])
+      ensure
+        lim_batches.each(&.release)
+      end
+
+      # 4. AlwaysFalse predicate returns EmptyBatchStream
+      af_stream = fmt.open_stream(io, Arrow::File::ReadOptions.new(
+        projection: [1],
+        predicates: [Arrow::Predicate.always_false],
+        pool: pool,
+      ))
+      af_stream.schema.column_names.should eq(["score"])
+      af_stream.collect_batches.should be_empty
+
+      # 5. CancellationToken
+      token = Arrow::CancellationToken.new
+      token.cancel("aborted")
+      expect_raises(Arrow::CancelledError) do
+        fmt.open_stream(io, Arrow::File::ReadOptions.new(pool: pool, cancellation: token))
+      end
+
+      # 6. write_batches roundtrip & Lz4Codec delegation check
+      b_single = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([42_i64], pool: pool),
+        Arrow::Float64Array.from_nullable([3.14], pool: pool),
+        Arrow::Utf8ViewArray.from_nullable(["ok"], pool: pool),
+      ] of Arrow::ColumnArray)
+      io2 = IO::Memory.new
+      begin
+        fmt.write_batches(io2, schema, [b_single])
+      ensure
+        b_single.release
+      end
+      round = fmt.read_all(io2, Arrow::File::ReadOptions.new(pool: pool))
+      begin
+        round.size.should eq(1)
+        round[0]["id"].as(Arrow::Int64Array).to_a.should eq([42_i64])
+      ensure
+        round.each(&.release)
+      end
+
+      lz4_sample = ("vortex-lz4-delegation-check-" * 16).to_slice
+      lz4_comp = Arrow::Vortex::Lz4Codec.compress_size_prepended(lz4_sample)
+      Arrow::Vortex::Lz4Codec.decompress_size_prepended(lz4_comp).should eq(lz4_sample)
+    end
+  end
 end
 
 private class RangeOnlyVortexStore
