@@ -8,12 +8,25 @@ module Arrow
     # Exact FastLanes (1024-element transposed SIMD layout), ALP/ALP-RD, and FSST
     # bit-level kernels matching `vortex-fastlanes-0.76.0`, `vortex-alp-0.76.0`,
     # and `vortex-fsst-0.76.0` / `fsst-rs-0.5.11`.
+    #
+    # ```
+    # input = Slice(UInt32).new(1024) { |i| (i % 16).to_u32 }
+    # packed = Bytes.new(1024 * 4 // 8)
+    # Arrow::Vortex::FastLanes.pack_chunk(input, 4, UInt32, packed, 0)
+    #
+    # output = Slice(UInt32).new(1024, 0_u32)
+    # Arrow::Vortex::FastLanes.unpack_chunk(packed, 0, 4, UInt32, output)
+    # output == input # => true
+    # ```
     module FastLanes
       extend self
 
-      CHUNK    = 1024
+      # Fixed FastLanes SIMD chunk length (1024 elements).
+      CHUNK = 1024
+      # :nodoc:
       FL_ORDER = StaticArray[0, 4, 2, 6, 1, 5, 3, 7]
 
+      # :nodoc:
       @[AlwaysInline]
       def fl_transpose(i : Int32) : Int32
         ((i & 15) << 6) + (FL_ORDER[(i >> 4) & 7] << 3) + (i >> 7)
@@ -695,22 +708,40 @@ module Arrow
       end
     end
 
-    # Exact ALP / ALP-RD floating-point decoding constants (`vortex-alp-0.76.0`).
+    # Adaptive Lossless Floating-Point (ALP) encoders and lookup constants
+    # matching `vortex-alp-0.76.0`.
+    #
+    # ```
+    # pool = Arrow::MemoryPool.new
+    # col = Arrow::Float64Array.from_values([1.25, 2.50, 3.75, 5.00], pool: pool)
+    # begin
+    #   if res = Arrow::Vortex::Alp.encode_f64(col)
+    #     exp_e, exp_f, encoded, _patch_idx, _patch_vals = res
+    #     encoded.size # => 4
+    #   end
+    # ensure
+    #   col.release
+    # end
+    # ```
     module Alp
+      # :nodoc:
       F10_F32 = StaticArray[
         1.0_f32, 1e1_f32, 1e2_f32, 1e3_f32, 1e4_f32, 1e5_f32,
         1e6_f32, 1e7_f32, 1e8_f32, 1e9_f32, 1e10_f32,
       ]
+      # :nodoc:
       IF10_F32 = StaticArray[
         1.0_f32, 1e-1_f32, 1e-2_f32, 1e-3_f32, 1e-4_f32, 1e-5_f32,
         1e-6_f32, 1e-7_f32, 1e-8_f32, 1e-9_f32, 1e-10_f32,
       ]
+      # :nodoc:
       F10_F64 = StaticArray[
         1.0_f64, 1e1_f64, 1e2_f64, 1e3_f64, 1e4_f64, 1e5_f64,
         1e6_f64, 1e7_f64, 1e8_f64, 1e9_f64, 1e10_f64, 1e11_f64,
         1e12_f64, 1e13_f64, 1e14_f64, 1e15_f64, 1e16_f64, 1e17_f64,
         1e18_f64, 1e19_f64, 1e20_f64, 1e21_f64, 1e22_f64, 1e23_f64,
       ]
+      # :nodoc:
       IF10_F64 = StaticArray[
         1.0_f64, 1e-1_f64, 1e-2_f64, 1e-3_f64, 1e-4_f64, 1e-5_f64,
         1e-6_f64, 1e-7_f64, 1e-8_f64, 1e-9_f64, 1e-10_f64, 1e-11_f64,
@@ -718,14 +749,22 @@ module Arrow
         1e-18_f64, 1e-19_f64, 1e-20_f64, 1e-21_f64, 1e-22_f64, 1e-23_f64,
       ]
 
-      MAX_EXP_F64        =                          18
-      MAX_EXP_F32        =                          10
-      MAX_INT_F64        = 4_503_599_627_370_495.0_f64 # 2^52 - 1 (exact in IEEE-754 double)
-      MAX_INT_F32        =             8_388_607.0_f32 # 2^23 - 1 (exact in IEEE-754 float)
-      SWEET_F64          = 6_755_399_441_055_744.0_f64 # 2^51 + 2^52 (IEEE-754 fast round-to-nearest-even)
+      # :nodoc:
+      MAX_EXP_F64 = 18
+      # :nodoc:
+      MAX_EXP_F32 = 10
+      # :nodoc:
+      MAX_INT_F64 = 4_503_599_627_370_495.0_f64 # 2^52 - 1 (exact in IEEE-754 double)
+      # :nodoc:
+      MAX_INT_F32 = 8_388_607.0_f32 # 2^23 - 1 (exact in IEEE-754 float)
+      # :nodoc:
+      SWEET_F64 = 6_755_399_441_055_744.0_f64 # 2^51 + 2^52 (IEEE-754 fast round-to-nearest-even)
+      # :nodoc:
       FAST_ROUND_MAX_F64 = 2_251_799_813_685_247.0_f64 # 2^51 - 1
-      SWEET_F32          =            12_582_912.0_f32 # 2^22 + 2^23
-      FAST_ROUND_MAX_F32 =             4_194_303.0_f32 # 2^22 - 1
+      # :nodoc:
+      SWEET_F32 = 12_582_912.0_f32 # 2^22 + 2^23
+      # :nodoc:
+      FAST_ROUND_MAX_F32 = 4_194_303.0_f32 # 2^22 - 1
 
       # Pure-Crystal ALP F64 encoder returning `{exp_e, exp_f, encoded_i64, patch_indices, patch_values}`
       # or `nil` if the exception rate exceeds `max_exception_ratio`.
@@ -1372,9 +1411,17 @@ module Arrow
     # Thread-safe pooled LZ4 block codec backed by `Flint::BlockCodec` for Vortex
     # LZ4-compressed buffers and segments (preserving 4-byte LE size-prepended framing
     # and `Arrow::Vortex::Error` semantics).
+    #
+    # ```
+    # data = ("vortex-lz4-block-" * 16).to_slice
+    # compressed = Arrow::Vortex::Lz4Codec.compress_size_prepended(data)
+    # restored = Arrow::Vortex::Lz4Codec.decompress_size_prepended(compressed)
+    # restored == data # => true
+    # ```
     module Lz4Codec
       extend self
 
+      # :nodoc:
       MAX_POOLED_CODECS = 32
       @@codec_mutex = Sync::Mutex.new
       @@codec_pool = [] of ::Flint::BlockCodec
@@ -1401,6 +1448,7 @@ module Arrow
         decompress_block(src[4..], expected.to_i32)
       end
 
+      # Decompresses a raw LZ4 block `src` whose exact uncompressed byte length is `expected_len`.
       def decompress_block(src : Bytes, expected_len : Int32) : Bytes
         raise Error.new("Negative expected_len: #{expected_len}") if expected_len < 0
         return Bytes.empty if expected_len == 0 && src.empty?
@@ -1409,12 +1457,14 @@ module Arrow
         raise Error.new(ex.message)
       end
 
+      # Compresses `src` as an LZ4 block prefixed with its 4-byte little-endian uncompressed size.
       def compress_size_prepended(src : Bytes) : Bytes
         with_codec { |c| c.compress(src) }
       rescue ex : ::Flint::Error
         raise Error.new(ex.message)
       end
 
+      # Compresses `src` into a raw LZ4 block without a length prefix.
       def compress_block(src : Bytes) : Bytes
         return Bytes.empty if src.empty?
         with_codec { |c| c.compress_raw(src) }
@@ -1424,15 +1474,26 @@ module Arrow
     end
 
     # Exact FSST byte-level trainer, compressor & decompressor (`fsst-rs-0.5.11`).
+    #
+    # ```
+    # samples = ["https://api.example.com/v1/orders".to_slice, "https://api.example.com/v1/users".to_slice]
+    # table = Arrow::Vortex::Fsst.train_table(samples)
+    # buf = IO::Memory.new
+    # table.compress_into(samples[0], buf)
+    # restored = Arrow::Vortex::Fsst.decompress(table.symbols, table.symbol_lengths, buf.to_slice, samples[0].size)
+    # restored == samples[0] # => true
+    # ```
     module Fsst
       extend self
 
+      # Escape byte (`0xFF`) introducing a single literal uncompressed byte in an FSST stream.
       ESCAPE_CODE = 0xFF_u8
-      MAX_SYMBOLS =     255
-      MAX_SYM_LEN =       8
+      # Maximum number of symbols in an FSST symbol table (`0..254`).
+      MAX_SYMBOLS = 255
+      # Maximum byte length of a single FSST symbol (`1..8` bytes).
+      MAX_SYM_LEN = 8
 
-      # Stack-allocated value-type key for FSST symbols (1..8 bytes) avoiding
-      # per-position String heap allocations during symbol table training.
+      # :nodoc:
       struct SymKey
         getter word : UInt64
         getter len : UInt8
@@ -1462,11 +1523,7 @@ module Arrow
         end
       end
 
-      # Direct-mapped 16-byte L1-hot hash slot matching official FSST (`fsst-rs`):
-      # `val` holds the 3..8-byte symbol bytes (little-endian), `icl` packs:
-      #   bits 0..5:   ignored_bits = (8 - len) * 8
-      #   bits 8..15:  symbol code (0..254)
-      #   bits 16..23: symbol length (3..8); 0 means empty slot
+      # :nodoc:
       struct HashSlot
         getter val : UInt64
         getter icl : UInt64
@@ -1477,14 +1534,26 @@ module Arrow
 
       # Compiled symbol table for O(1) L1-hot direct-mapped longest-prefix matching
       # (zero GC Hash lookups, single 16-byte load on 3..8-byte symbol hits).
+      #
+      # ```
+      # table = Arrow::Vortex::Fsst::SymbolTable.new(["http://".to_slice, ".com".to_slice])
+      # table.num_syms # => 2
+      # ```
       class SymbolTable
-        HASH_SIZE  =                   2048
-        HASH_MASK  =                   2047
-        HASH_SHIFT =                     53
-        HASH_MULT  = 0x9e3779b97f4a7c15_u64
+        # :nodoc:
+        HASH_SIZE = 2048
+        # :nodoc:
+        HASH_MASK = 2047
+        # :nodoc:
+        HASH_SHIFT = 53
+        # :nodoc:
+        HASH_MULT = 0x9e3779b97f4a7c15_u64
 
-        getter symbols : Bytes        # num_syms * 8 bytes
-        getter symbol_lengths : Bytes # num_syms bytes
+        # Packed symbol buffer (`#num_syms * 8` bytes, 8 bytes per symbol).
+        getter symbols : Bytes
+        # Byte length of each symbol (`#num_syms` bytes, each `1..8`).
+        getter symbol_lengths : Bytes
+        # Number of symbols stored in this table (`0..255`).
         getter num_syms : Int32
         # Single-byte direct lookup (0..254 code, or 0xFF if absent)
         @single : StaticArray(UInt8, 256)
@@ -1496,6 +1565,9 @@ module Arrow
         # 65536-entry direct 2-byte prefix fallback table: bits 0..7 = code, bits 8..15 = len (1 or 2)
         @short_tab : Slice(UInt16)
 
+        # Builds a compiled `SymbolTable` from `sym_list`, sorting symbols into
+        # official `vortex-fsst` order (multi-byte symbols in non-decreasing length
+        # order followed by single-byte symbols).
         def initialize(
           sym_list : Array(Bytes),
           short_tab_storage : Slice(UInt16)? = nil,
@@ -1586,11 +1658,13 @@ module Arrow
           end
         end
 
+        # :nodoc:
         @[AlwaysInline]
         def sym_u64_at(code : Int32) : UInt64
           @sym_u64.to_unsafe[code]
         end
 
+        # :nodoc:
         @[AlwaysInline]
         def sym_len_at(code : Int32) : Int32
           @sym_lens.to_unsafe[code].to_i32
@@ -1647,11 +1721,14 @@ module Arrow
           {@single.to_unsafe[src_ptr[0].to_i32], 1}
         end
 
+        # Finds the longest matching symbol starting at `src[pos..]`, returning
+        # `{code, matched_len}` or `{ESCAPE_CODE, 1}` when no symbol matches.
         @[AlwaysInline]
         def find_longest(src : Bytes, pos : Int32) : {UInt8, Int32}
           find_longest_ptr(src.to_unsafe + pos, src.size - pos)
         end
 
+        # Returns the slice of bytes represented by symbol `code`.
         def symbol_bytes(code : Int32) : Bytes
           slen = @symbol_lengths[code].to_i32
           @symbols[code * 8, slen]
@@ -1724,6 +1801,8 @@ module Arrow
           (out_p - dst_ptr).to_i32
         end
 
+        # Compresses `src` using this symbol table and appends the FSST-encoded bytes
+        # to `dst`, returning the number of compressed bytes written.
         def compress_into(src : Bytes, dst : IO::Memory | Arrow::AlignedBufferIO) : Int32
           start_pos = dst.pos.to_i32
           pos = 0
@@ -2253,18 +2332,31 @@ module Arrow
       # Pre-unpacked immutable FSST decoder table cached across queries so repeated
       # point lookups and scans never re-parse symbol tables or recompute symbol masks.
       class DecodeTable
+        # Number of valid symbols in this decoder table (`0..255`).
         getter num_syms : Int32
+        # :nodoc:
         getter raw_symbols_size : Int32
+        # :nodoc:
         getter raw_symbol_lengths_size : Int32
+        # :nodoc:
         getter hash_lo : UInt64
+        # :nodoc:
         getter hash_hi : UInt64
+        # :nodoc:
         getter quick_tag : UInt64
+        # :nodoc:
         getter sym_u64 : StaticArray(UInt64, 256)
+        # :nodoc:
         getter sym_lens : StaticArray(UInt8, 256)
+        # :nodoc:
         getter sym_masks : StaticArray(UInt64, 256)
+        # :nodoc:
         getter sym_last_byte : StaticArray(UInt8, 256)
+        # :nodoc:
         getter sym_prev_byte : StaticArray(UInt8, 256)
 
+        # Unpacks raw `symbols` (`num_syms * 8` bytes) and `symbol_lengths` into
+        # fast fixed-size lookup arrays for SWAR decompression.
         def initialize(
           symbols : Bytes,
           symbol_lengths : Bytes,
@@ -2306,42 +2398,50 @@ module Arrow
           end
         end
 
+        # :nodoc:
         @[AlwaysInline]
         def sym_u64_ptr : Pointer(UInt64)
           @sym_u64.to_unsafe
         end
 
+        # :nodoc:
         @[AlwaysInline]
         def sym_lens_ptr : Pointer(UInt8)
           @sym_lens.to_unsafe
         end
 
+        # :nodoc:
         @[AlwaysInline]
         def sym_masks_ptr : Pointer(UInt64)
           @sym_masks.to_unsafe
         end
 
+        # :nodoc:
         @[AlwaysInline]
         def sym_last_byte_ptr : Pointer(UInt8)
           @sym_last_byte.to_unsafe
         end
 
+        # :nodoc:
         @[AlwaysInline]
         def sym_prev_byte_ptr : Pointer(UInt8)
           @sym_prev_byte.to_unsafe
         end
 
+        # :nodoc:
         @[AlwaysInline]
         def matches_hash?(h_lo : UInt64, h_hi : UInt64, sym_size : Int32, lens_size : Int32) : Bool
           @hash_lo == h_lo && @hash_hi == h_hi && @raw_symbols_size == sym_size && @raw_symbol_lengths_size == lens_size
         end
 
+        # :nodoc:
         @[AlwaysInline]
         def matches_tag?(tag : UInt64, sym_size : Int32, lens_size : Int32) : Bool
           @quick_tag == tag && @raw_symbols_size == sym_size && @raw_symbol_lengths_size == lens_size
         end
       end
 
+      # Alias for `DecodeTable`.
       alias Decoder = DecodeTable
 
       # Fast O(1) 4-word fingerprint of `(symbols, symbol_lengths)` used to validate
@@ -2374,9 +2474,18 @@ module Arrow
       # Bounded, thread-safe LRU cache of pre-unpacked `Fsst::DecodeTable`s supporting
       # both O(1) keyed segment lookups (`get_or_prepare_by_key`) and single-pass
       # 128-bit content-hashed lookups (`get_or_prepare`).
+      #
+      # ```
+      # cache = Arrow::Vortex::Fsst::DecodeTableCache.new(max_entries: 64)
+      # table = Arrow::Vortex::Fsst::SymbolTable.new(["prefix_".to_slice])
+      # dt = cache.get_or_prepare(table.symbols, table.symbol_lengths)
+      # cache.size # => 1
+      # ```
       class DecodeTableCache
+        # Default maximum number of cached FSST decode tables.
         DEFAULT_MAX_ENTRIES = 512
 
+        # Maximum number of entries retained in this LRU cache before eviction.
         getter max_entries : Int32
 
         @rwlock = Sync::RWLock.new
@@ -2387,26 +2496,33 @@ module Arrow
         @misses : Int64 = 0_i64
         @evictions : Int64 = 0_i64
 
+        # Creates a new `DecodeTableCache` holding at most `max_entries` tables.
+        # Pass `0` to disable caching.
         def initialize(@max_entries : Int32 = DEFAULT_MAX_ENTRIES)
           raise ArgumentError.new("max_entries must be non-negative, got #{@max_entries}") if @max_entries < 0
         end
 
+        # Returns the current number of cached decode tables.
         def size : Int32
           @rwlock.read { @entries.size }
         end
 
+        # Returns the total number of cache hits recorded since creation or `#clear`.
         def hits : Int64
           @hits.get
         end
 
+        # Returns the total number of cache misses recorded since creation or `#clear`.
         def misses : Int64
           @rwlock.read { @misses }
         end
 
+        # Returns the total number of LRU evictions performed since creation or `#clear`.
         def evictions : Int64
           @rwlock.read { @evictions }
         end
 
+        # Empties the cache and resets hit, miss, and eviction counters to zero.
         def clear : Nil
           @rwlock.write do
             @entries.clear
@@ -2482,6 +2598,8 @@ module Arrow
           end
         end
 
+        # Content-hashed lookup returning a cached `DecodeTable` for `(symbols, symbol_lengths)`,
+        # unpacking and inserting it on a cache miss.
         def get_or_prepare(symbols : Bytes, symbol_lengths : Bytes) : DecodeTable
           return DecodeTable.new(symbols, symbol_lengths) if @max_entries <= 0
 
@@ -2580,10 +2698,13 @@ module Arrow
 
       @@decode_table_cache = DecodeTableCache.new
 
+      # Returns the process-wide `DecodeTableCache` shared by FSST decoders.
       def decode_table_cache : DecodeTableCache
         @@decode_table_cache
       end
 
+      # Looks up or builds a cached `DecodeTable` for `(symbols, symbol_lengths)`,
+      # using the O(1) keyed fast path when `cache_key` is provided.
       @[AlwaysInline]
       def cached_decode_table(symbols : Bytes, symbol_lengths : Bytes, cache_key : UInt64? = nil) : DecodeTable
         if k = cache_key
@@ -2922,6 +3043,8 @@ module Arrow
         out_len > expected_len ? expected_len : out_len
       end
 
+      # Decompresses FSST-encoded `compressed` bytes using `symbols` and `symbol_lengths`
+      # into a newly allocated byte slice of up to `expected_len` bytes.
       def decompress(symbols : Bytes, symbol_lengths : Bytes, compressed : Bytes, expected_len : Int32) : Bytes
         return Bytes.empty if expected_len == 0
         table = cached_decode_table(symbols, symbol_lengths)

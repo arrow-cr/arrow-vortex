@@ -8,28 +8,43 @@ require "./encodings"
 
 module Arrow
   module Vortex
-    # Official Vortex container magic bytes (`VTXF`) and EOF trailer constants.
-    MAGIC          = "VTXF".to_slice
+    # Official 4-byte Vortex container magic header/trailer (`"VTXF"`).
+    MAGIC = "VTXF".to_slice
+    # Supported Vortex container wire format version (`1`).
     FORMAT_VERSION = 1_u16
-    EOF_SIZE       =     8 # u16 version + u16 postscript_length + 4-byte 'VTXF'
+    # Byte size of the Vortex EOF trailer (`u16 version + u16 postscript_length + 4-byte "VTXF"`).
+    EOF_SIZE = 8
 
-    # Built-in Vortex 0.76.0 layout Wire IDs registered in `Footer.layout_specs`.
-    LAYOUT_FLAT    = "vortex.flat"
-    LAYOUT_STRUCT  = "vortex.struct"
+    # Wire ID for leaf `vortex.flat` single-segment layouts (`Footer.layout_specs`).
+    LAYOUT_FLAT = "vortex.flat"
+    # Wire ID for columnar `vortex.struct` field-splitting layouts (`Footer.layout_specs`).
+    LAYOUT_STRUCT = "vortex.struct"
+    # Wire ID for row-range `vortex.chunked` layouts (`Footer.layout_specs`).
     LAYOUT_CHUNKED = "vortex.chunked"
-    LAYOUT_DICT    = "vortex.dict"
-    LAYOUT_ZONED   = "vortex.zoned"
-    LAYOUT_STATS   = "vortex.stats"
+    # Wire ID for shared-dictionary `vortex.dict` layouts (`Footer.layout_specs`).
+    LAYOUT_DICT = "vortex.dict"
+    # Wire ID for Vortex 0.76 `vortex.zoned` aggregate zone-map layouts (`Footer.layout_specs`).
+    LAYOUT_ZONED = "vortex.zoned"
+    # Wire ID for legacy `vortex.stats` zone-map layouts (`Footer.layout_specs`).
+    LAYOUT_STATS = "vortex.stats"
 
     # Registry for custom transparent wrapper layout IDs whose first child (`children[0]`)
     # delegates directly to the underlying data layout.
     @@transparent_layouts = Set(String).new
     @@transparent_layouts_lock = Sync::RWLock.new
 
+    # Registers a custom transparent wrapper layout `id` whose first child (`children[0]`)
+    # delegates directly to the underlying data layout during reads and pruning.
+    #
+    # ```
+    # Arrow::Vortex.register_transparent_layout("custom.passthrough")
+    # Arrow::Vortex.transparent_layout?("custom.passthrough") # => true
+    # ```
     def self.register_transparent_layout(id : String) : Nil
       @@transparent_layouts_lock.write { @@transparent_layouts << id }
     end
 
+    # Returns `true` if `id` was registered via `.register_transparent_layout`.
     def self.transparent_layout?(id : String) : Bool
       @@transparent_layouts_lock.read { @@transparent_layouts.includes?(id) }
     end
@@ -49,15 +64,27 @@ module Arrow
 
     # Fixed-size 16-byte FlatBuffers struct locating a physical byte range in a `.vortex` file.
     # Matches `footer.fbs::SegmentSpec`.
+    #
+    # ```
+    # spec = Arrow::Vortex::SegmentSpec.new(offset: 64_u64, length: 128_u32, alignment_exponent: 6_u8)
+    # spec.alignment_bytes # => 64
+    # ```
     struct SegmentSpec
+      # Serialized byte size of an inline `footer.fbs::SegmentSpec` struct (`16` bytes).
       BYTE_SIZE = 16
 
+      # Byte offset of the segment from the start of the `.vortex` file.
       getter offset : UInt64
+      # Physical byte length of the segment on disk.
       getter length : UInt32
+      # Power-of-two alignment exponent (`2^alignment_exponent` bytes).
       getter alignment_exponent : UInt8
+      # Segment-level compression code (`0` = none, `1` = LZ4, etc.).
       getter compression : UInt8
+      # Segment-level encryption indicator (`0` = unencrypted).
       getter encryption : UInt16
 
+      # Creates a `SegmentSpec` describing a physical segment at `offset` of `length` bytes.
       def initialize(
         @offset : UInt64,
         @length : UInt32,
@@ -67,10 +94,12 @@ module Arrow
       )
       end
 
+      # Returns the segment alignment in bytes (`1 << #alignment_exponent`).
       def alignment_bytes : Int32
         1 << @alignment_exponent.to_i32
       end
 
+      # :nodoc:
       def write_inline(b : FB::Builder) : UInt32
         b.prep(8, BYTE_SIZE)
         b.place_u16(@encryption)
@@ -81,6 +110,7 @@ module Arrow
         b.current_offset
       end
 
+      # :nodoc:
       def self.read_at(bytes : Bytes, pos : Int32) : SegmentSpec
         off = IO::ByteFormat::LittleEndian.decode(UInt64, bytes[pos, 8])
         len = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[pos + 8, 4])
@@ -90,7 +120,7 @@ module Arrow
         new(off, len, align, comp, enc)
       end
 
-      # Serializes as a `footer.fbs::PostscriptSegment` TABLE.
+      # :nodoc:
       def write_postscript_segment(b : FB::Builder) : UInt32
         # table PostscriptSegment { offset: uint64(0), length: uint32(1), alignment_exponent: uint8(2), _compression(3), _encryption(4) }
         b.start_object(5)
@@ -100,6 +130,7 @@ module Arrow
         b.end_object
       end
 
+      # :nodoc:
       def self.read_postscript_segment(t : FB::Table) : SegmentSpec
         off = t.get_u64(0)
         len = t.get_u32(1)
@@ -115,12 +146,24 @@ module Arrow
 
     # File-tail `Postscript` FlatBuffer (`footer.fbs::Postscript`).
     # Each field is a `PostscriptSegment` TABLE locating `dtype`, `layout`, optional `statistics`, and `footer`.
+    #
+    # ```
+    # seg = Arrow::Vortex::SegmentSpec.new(64_u64, 32_u32)
+    # ps = Arrow::Vortex::Postscript.new(dtype: seg, layout: seg, footer: seg)
+    # roundtripped = Arrow::Vortex::Postscript.from_flatbuffer(ps.to_flatbuffer)
+    # roundtripped.footer.offset # => 64_u64
+    # ```
     class Postscript
+      # Optional segment locating the serialized root `DType` FlatBuffer.
       getter dtype : SegmentSpec?
+      # Segment locating the serialized root `LayoutNode` FlatBuffer.
       getter layout : SegmentSpec
+      # Optional segment locating file-level statistics.
       getter statistics : SegmentSpec?
+      # Segment locating the serialized `Footer` FlatBuffer.
       getter footer : SegmentSpec
 
+      # Creates a `Postscript` referencing the file's `dtype`, `layout`, `footer`, and optional `statistics` segments.
       def initialize(
         @dtype : SegmentSpec?,
         @layout : SegmentSpec,
@@ -129,6 +172,7 @@ module Arrow
       )
       end
 
+      # Serializes this `Postscript` to a `footer.fbs::Postscript` FlatBuffer byte slice.
       def to_flatbuffer : Bytes
         b = FB::Builder.new(256)
         dtype_off = @dtype.try(&.write_postscript_segment(b)) || 0_u32
@@ -145,6 +189,7 @@ module Arrow
         b.finish(b.end_object)
       end
 
+      # Deserializes a `Postscript` from a `footer.fbs::Postscript` FlatBuffer byte slice.
       def self.from_flatbuffer(bytes : Bytes) : Postscript
         t = FB::Table.root(bytes)
         dtype = t.get_table(0).try { |st| SegmentSpec.read_postscript_segment(st) }
@@ -163,13 +208,29 @@ module Arrow
 
     # File `Footer` FlatBuffer (`footer.fbs::Footer`) holding the interned `ArraySpec`/`LayoutSpec`
     # dictionaries and the master `SegmentSpec` inline-struct table.
+    #
+    # ```
+    # footer = Arrow::Vortex::Footer.new(
+    #   array_specs: [Arrow::Vortex::ENC_PRIMITIVE],
+    #   layout_specs: [Arrow::Vortex::LAYOUT_FLAT],
+    #   segment_specs: [Arrow::Vortex::SegmentSpec.new(64_u64, 128_u32)],
+    # )
+    # decoded = Arrow::Vortex::Footer.from_flatbuffer(footer.to_flatbuffer)
+    # decoded.array_specs # => ["vortex.primitive"]
+    # ```
     class Footer
+      # Interned array encoding wire IDs referenced by `ArrayNode#encoding_idx`.
       getter array_specs : Array(String)
+      # Interned layout encoding wire IDs referenced by `LayoutNode#encoding_idx`.
       getter layout_specs : Array(String)
+      # Master table of physical `SegmentSpec` entries indexed by segment ID.
       getter segment_specs : Array(SegmentSpec)
+      # Optional file-level compression spec table.
       getter compression_specs : Array(UInt8)
+      # Number of encryption spec entries declared in the footer.
       getter encryption_specs_count : Int32
 
+      # Creates a `Footer` with the given interned specs and segment table.
       def initialize(
         @array_specs : Array(String),
         @layout_specs : Array(String),
@@ -179,6 +240,7 @@ module Arrow
       )
       end
 
+      # Serializes this `Footer` to a `footer.fbs::Footer` FlatBuffer byte slice.
       def to_flatbuffer : Bytes
         b = FB::Builder.new(512)
         arr_offs = @array_specs.map do |s|
@@ -211,6 +273,7 @@ module Arrow
         b.finish(b.end_object)
       end
 
+      # Deserializes a `Footer` from a `footer.fbs::Footer` FlatBuffer byte slice.
       def self.from_flatbuffer(bytes : Bytes) : Footer
         t = FB::Table.root(bytes)
         array_specs = t.get_table_vector(0).map { |st| st.get_string(0) || "" }
@@ -229,13 +292,25 @@ module Arrow
 
     # Composable physical `Layout` tree node (`layout.fbs::Layout`).
     # Exact slot order: encoding(0), row_count(1), metadata(2), children(3), segments(4).
+    #
+    # ```
+    # node = Arrow::Vortex::LayoutNode.new(encoding_idx: 0_u16, row_count: 100_u64, segments: [0_u32])
+    # decoded = Arrow::Vortex::LayoutNode.from_flatbuffer(node.to_flatbuffer)
+    # decoded.row_count # => 100_u64
+    # ```
     class LayoutNode
+      # Index into `Footer.layout_specs` identifying this node's layout encoding.
       getter encoding_idx : UInt16
+      # Total logical row count covered by this layout subtree.
       getter row_count : UInt64
+      # Layout-specific binary metadata payload (e.g., `FlatLayoutMetadata` or `ZonedMetadata`).
       getter metadata : Bytes
+      # Child layout nodes (e.g., struct fields, chunk children, or `[data, stats]`).
       getter children : Array(LayoutNode)
+      # Segment IDs (indices into `Footer.segment_specs`) directly referenced by this node.
       getter segments : Array(UInt32)
 
+      # Creates a `LayoutNode` with the given layout encoding index, row count, children, segments, and metadata.
       def initialize(
         @encoding_idx : UInt16,
         @row_count : UInt64,
@@ -245,11 +320,13 @@ module Arrow
       )
       end
 
+      # Serializes this layout tree to a `layout.fbs::Layout` FlatBuffer byte slice.
       def to_flatbuffer : Bytes
         b = FB::Builder.new(512)
         b.finish(write_fb(b))
       end
 
+      # :nodoc:
       def write_fb(b : FB::Builder) : UInt32
         meta_off = @metadata.empty? ? 0_u32 : b.create_byte_vector(@metadata)
         child_offs = @children.map { |c| c.write_fb(b) }
@@ -272,10 +349,12 @@ module Arrow
         b.end_object
       end
 
+      # Deserializes a `LayoutNode` tree from a `layout.fbs::Layout` FlatBuffer byte slice.
       def self.from_flatbuffer(bytes : Bytes) : LayoutNode
         read_fb(FB::Table.root(bytes))
       end
 
+      # :nodoc:
       def self.read_fb(t : FB::Table) : LayoutNode
         enc = t.get_u16(0)
         rc = t.get_u64(1)
@@ -294,11 +373,14 @@ module Arrow
 
     # Parsed metadata for `vortex.flat` (`FlatLayoutMetadata`).
     struct FlatLayoutMeta
+      # Optional inline `array.fbs::Array` FlatBuffer stored in layout metadata rather than the segment tail.
       getter array_encoding_tree : Bytes?
 
+      # Creates a `FlatLayoutMeta` with an optional `array_encoding_tree`.
       def initialize(@array_encoding_tree : Bytes? = nil)
       end
 
+      # Parses `FlatLayoutMetadata` from Protobuf-encoded `bytes`.
       def self.parse(bytes : Bytes) : FlatLayoutMeta
         return new(nil) if bytes.empty?
         r = ::Protobuf::SliceReader.new(bytes)
@@ -317,10 +399,14 @@ module Arrow
 
     # Parsed metadata for `vortex.dict` layout (`DictLayoutMetadata`).
     struct DictLayoutMeta
+      # Primitive integer type of the dictionary codes child layout.
       getter codes_ptype : PType
+      # Optional nullability flag for the dictionary codes child layout.
       getter is_nullable_codes : Bool?
+      # Optional hint indicating whether every dictionary value entry is referenced.
       getter all_values_referenced : Bool?
 
+      # Creates a `DictLayoutMeta` descriptor.
       def initialize(
         @codes_ptype : PType,
         @is_nullable_codes : Bool? = nil,
@@ -328,6 +414,7 @@ module Arrow
       )
       end
 
+      # Parses `DictLayoutMetadata` from Protobuf-encoded `bytes`.
       def self.parse(bytes : Bytes) : DictLayoutMeta
         r = ::Protobuf::SliceReader.new(bytes)
         cp = PType::U8
@@ -348,15 +435,31 @@ module Arrow
     end
 
     # Parsed metadata for `vortex.stats` (legacy zone map) and `vortex.zoned` (0.76 aggregate zone map).
+    #
+    # ```
+    # col_dt = Arrow::Vortex::DType.primitive(Arrow::Vortex::PType::I64, nullable: true)
+    # raw = Arrow::Vortex::ZoneLayoutMeta.encode_zoned(65_536_u32, ["vortex.min", "vortex.max", "vortex.null_count"])
+    # meta = Arrow::Vortex::ZoneLayoutMeta.parse_zoned(raw, col_dt).not_nil!
+    # meta.zone_len  # => 65_536_u32
+    # meta.min_field # => "vortex.min"
+    # ```
     struct ZoneLayoutMeta
+      # Number of rows per fixed-size zone (`0` when zone boundaries follow child chunks).
       getter zone_len : UInt32
+      # Logical `Struct` `DType` describing the decoded zone-map statistics table.
       getter stats_dtype : DType?
+      # Field name holding per-zone minimum bounds, if present.
       getter min_field : String?
+      # Field name holding per-zone maximum bounds, if present.
       getter max_field : String?
+      # Field name holding per-zone `min_is_truncated` booleans, if present.
       getter min_trunc_field : String?
+      # Field name holding per-zone `max_is_truncated` booleans, if present.
       getter max_trunc_field : String?
+      # Field name holding per-zone null counts, if present.
       getter null_count_field : String?
 
+      # Creates a `ZoneLayoutMeta` descriptor.
       def initialize(
         @zone_len : UInt32,
         @stats_dtype : DType? = nil,
@@ -400,6 +503,7 @@ module Arrow
         DType.struct(names, dtypes, nullable: false)
       end
 
+      # Returns `true` if `dtype` supports ordered min/max zone-map statistics.
       def self.supports_min_max?(dtype : DType) : Bool
         case dtype.tag
         when .primitive?, .bool?, .utf8?, .binary?
@@ -411,6 +515,7 @@ module Arrow
         end
       end
 
+      # Parses legacy `vortex.stats` metadata (`[u32 LE zone_len][StatKind bitset]`) for `col_dtype`.
       def self.parse_legacy_stats(bytes : Bytes, col_dtype : DType) : ZoneLayoutMeta?
         return nil if bytes.size < 4
         zone_len = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[0, 4])
@@ -459,6 +564,7 @@ module Arrow
         new(zone_len, DType.struct(names, dtypes, nullable: false), min_f, max_f, min_tf, max_tf, nc_f)
       end
 
+      # Parses Vortex 0.76 `vortex.zoned` metadata (`[version=1][ZonedMetadata protobuf]`) for `col_dtype`.
       def self.parse_zoned(bytes : Bytes, col_dtype : DType) : ZoneLayoutMeta?
         return nil if bytes.size < 2 || bytes[0] != 1_u8
         r = ::Protobuf::SliceReader.new(bytes[1..])
@@ -588,17 +694,28 @@ module Arrow
     end
 
     # Per-column decoded zone-map summary used by `ZonePruner` during scans.
+    # Owns the pool-allocated `#stats_struct` array; call `#release` when finished.
     class ColumnZoneMap
+      # Fixed zone length in rows (`0` when explicit `#zone_ranges` are used).
       getter zone_len : Int64
+      # Per-zone minimum values column, if available.
       getter min_col : Arrow::ColumnArray?
+      # Per-zone maximum values column, if available.
       getter max_col : Arrow::ColumnArray?
+      # Optional per-zone `min_is_truncated` boolean flags.
       getter min_trunc : Arrow::BooleanArray?
+      # Optional per-zone `max_is_truncated` boolean flags.
       getter max_trunc : Arrow::BooleanArray?
+      # Optional per-zone null-count column.
       getter null_count_col : Arrow::ColumnArray?
+      # Underlying `Arrow::StructArray` holding all decoded zone statistics columns.
       getter stats_struct : Arrow::StructArray
+      # Optional explicit `{start_row, end_row}` bounds per zone for non-uniform chunks.
       getter zone_ranges : Array({Int64, Int64})?
+      # Total logical row count of the column.
       getter total_rows : Int64
 
+      # Creates a `ColumnZoneMap` wrapping a decoded `stats_struct` and its extracted stat columns.
       def initialize(
         @zone_len : Int64,
         @stats_struct : Arrow::StructArray,
@@ -612,10 +729,12 @@ module Arrow
       )
       end
 
+      # Returns the number of zones recorded in this zone map.
       def num_zones : Int32
         @stats_struct.length
       end
 
+      # Returns the recorded null count for zone `zi`, or `nil` if unavailable or null.
       def null_count_at(zi : Int32) : UInt64?
         nc = @null_count_col
         return nil unless nc
@@ -629,6 +748,7 @@ module Arrow
         end
       end
 
+      # Returns the number of logical rows covered by zone `zi`.
       def zone_row_count(zi : Int32) : Int64
         if ranges = @zone_ranges
           return 0_i64 if zi < 0 || zi >= ranges.size
@@ -641,6 +761,8 @@ module Arrow
         Math.max(ze - zs, 0_i64)
       end
 
+      # Copies this pool-backed zone map into an immutable, off-pool `CachedZoneMap`
+      # suitable for long-lived caching on `FileMetadata`.
       def to_cached : CachedZoneMap
         nz = num_zones
         mins = extract_cached_bounds(@min_col, nz)
@@ -690,27 +812,39 @@ module Arrow
         end
       end
 
+      # Releases the underlying pool-allocated `#stats_struct`.
       def release : Nil
         @stats_struct.release
       end
     end
 
+    # Scalar bound type stored inside `CachedZoneMap` (alias for `Arrow::PredicateValue`).
     alias CachedZoneBound = Arrow::PredicateValue
 
     # Immutable, off-pool cached copy of a column's zone-map statistics stored
     # on `FileMetadata` so repeated filtered scans skip disk reads and Vortex
     # stats decoding without holding `Arrow::MemoryPool` buffers.
     class CachedZoneMap
+      # Fixed zone length in rows (`0` when explicit `#zone_ranges` are used).
       getter zone_len : Int64
+      # Number of zones recorded in this cached zone map.
       getter num_zones : Int32
+      # Cached per-zone minimum bounds, or `nil` if min stats are absent.
       getter mins : Array(CachedZoneBound)?
+      # Cached per-zone maximum bounds, or `nil` if max stats are absent.
       getter maxs : Array(CachedZoneBound)?
+      # Optional per-zone `min_is_truncated` flags.
       getter min_trunc : Array(Bool)?
+      # Optional per-zone `max_is_truncated` flags.
       getter max_trunc : Array(Bool)?
+      # Optional explicit `{start_row, end_row}` bounds per zone for non-uniform chunks.
       getter zone_ranges : Array({Int64, Int64})?
+      # Optional per-zone null counts.
       getter null_counts : Array(UInt64?)?
+      # Total logical row count of the column.
       getter total_rows : Int64
 
+      # Creates an immutable `CachedZoneMap`.
       def initialize(
         @zone_len : Int64,
         @num_zones : Int32,
@@ -724,6 +858,7 @@ module Arrow
       )
       end
 
+      # Returns the cached null count for zone `zi`, or `nil` if unavailable.
       def null_count_at(zi : Int32) : UInt64?
         ncs = @null_counts
         return nil unless ncs
@@ -731,6 +866,7 @@ module Arrow
         ncs[zi]
       end
 
+      # Returns the number of logical rows covered by zone `zi`.
       def zone_row_count(zi : Int32) : Int64
         if ranges = @zone_ranges
           return 0_i64 if zi < 0 || zi >= ranges.size
@@ -744,16 +880,26 @@ module Arrow
       end
     end
 
+    # Comparison operator alias for `Arrow::PredicateOp`.
     alias PredicateOp = Arrow::PredicateOp
+    # Predicate literal value alias for `Arrow::PredicateValue`.
     alias PredicateValue = Arrow::PredicateValue
+    # Filter predicate alias for `Arrow::Predicate` used with `ZonePruner` and `Reader`.
     alias ZonePredicate = Arrow::Predicate
 
     # Evaluates `ZonePredicate` (`Arrow::Predicate`)s against per-column `ColumnZoneMap` /
     # `CachedZoneMap` min/max/null_count statistics by delegating predicate evaluation to
     # `Arrow::Stats::Pruner`.
+    #
+    # ```
+    # preds = [Arrow::Vortex::ZonePredicate.gt("price", 250.0)]
+    # Arrow::Vortex::ZonePruner.can_prune_range?(0_i64, 100_i64, zone_maps, schema, preds)
+    # ```
     module ZonePruner
       extend self
 
+      # Returns `true` if the row range `[range_start, range_end)` can be safely skipped
+      # because no row in any overlapping zone can satisfy all `predicates`.
       def can_prune_range?(
         range_start : Int64,
         range_end : Int64,

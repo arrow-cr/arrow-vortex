@@ -2,9 +2,17 @@ require "flatbuffers"
 
 module Arrow
   module Vortex
+    # :nodoc:
     alias FB = ::FlatBuffers
 
     # Vortex primitive type enum (`dtype.fbs::PType` and `dtype.proto::PType`).
+    #
+    # ```
+    # pt = Arrow::Vortex::PType::I64
+    # pt.byte_width   # => 8
+    # pt.signed_int?  # => true
+    # pt.to_data_type # => Arrow::DataType.int64
+    # ```
     enum PType : UInt8
       U8  =  0
       U16 =  1
@@ -18,6 +26,7 @@ module Arrow
       F32 =  9
       F64 = 10
 
+      # Returns the element width in bytes for this primitive type.
       def byte_width : Int32
         case self
         when .u8?, .i8?          then 1
@@ -28,22 +37,27 @@ module Arrow
         end
       end
 
+      # Returns `true` if this primitive type is a signed integer (`I8`..`I64`).
       def signed_int? : Bool
         i8? || i16? || i32? || i64?
       end
 
+      # Returns `true` if this primitive type is an unsigned integer (`U8`..`U64`).
       def unsigned_int? : Bool
         u8? || u16? || u32? || u64?
       end
 
+      # Returns `true` if this primitive type is any signed or unsigned integer.
       def integer? : Bool
         signed_int? || unsigned_int?
       end
 
+      # Returns `true` if this primitive type is an IEEE-754 float (`F16`, `F32`, or `F64`).
       def float? : Bool
         f16? || f32? || f64?
       end
 
+      # Converts this primitive type to the corresponding `Arrow::DataType`.
       def to_data_type : Arrow::DataType
         case self
         when .u8?  then Arrow::DataType.uint8
@@ -79,28 +93,60 @@ module Arrow
       Union         = 12
     end
 
-    # Official Vortex temporal extension IDs (`vortex-dtype`).
-    # Vortex TimeUnit byte codes: 0=Nanoseconds, 1=Microseconds, 2=Milliseconds, 3=Seconds, 4=Days.
+    # Vortex temporal extension ID for timestamps (`vortex-dtype`).
+    # Metadata encodes `[u8 time_unit][u16 LE tz_len][utf8 timezone]` where
+    # time units are `0=ns, 1=µs, 2=ms, 3=s, 4=days`.
     EXT_TIMESTAMP = "vortex.timestamp"
-    EXT_DATE      = "vortex.date"
-    EXT_TIME      = "vortex.time"
-    EXT_DURATION  = "vortex.duration"
+
+    # Vortex temporal extension ID for calendar dates (`vortex-dtype`).
+    EXT_DATE = "vortex.date"
+
+    # Vortex temporal extension ID for time-of-day values (`vortex-dtype`).
+    EXT_TIME = "vortex.time"
+
+    # Vortex temporal extension ID for elapsed durations (`vortex-dtype`).
+    EXT_DURATION = "vortex.duration"
 
     # Vortex logical data type (`dtype.fbs::DType`).
+    #
+    # ```
+    # schema = Arrow::Schema.new([
+    #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+    #   Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: true),
+    # ])
+    # dtype = Arrow::Vortex::DType.from_schema(schema)
+    # fb = dtype.to_flatbuffer
+    # roundtripped = Arrow::Vortex::DType.from_flatbuffer(fb)
+    # roundtripped.to_schema.column_names # => ["id", "name"]
+    # ```
     class DType
+      # Discriminant identifying this `DType`'s logical kind.
       getter tag : DTypeTag
+      # Returns `true` if values of this type may be null.
       getter? nullable : Bool
+      # Primitive element type when `#tag` is `DTypeTag::Primitive`.
       getter ptype : PType?
+      # Total decimal precision when `#tag` is `DTypeTag::Decimal`.
       getter decimal_precision : UInt8
+      # Decimal scale (power of ten) when `#tag` is `DTypeTag::Decimal`.
       getter decimal_scale : Int8
+      # Child field names when `#tag` is `DTypeTag::Struct`.
       getter field_names : Array(String)
+      # Child field types when `#tag` is `DTypeTag::Struct`.
       getter field_dtypes : Array(DType)
+      # Element type when `#tag` is `DTypeTag::List` or `DTypeTag::FixedSizeList`.
       getter element_dtype : DType?
+      # Fixed element count per list when `#tag` is `DTypeTag::FixedSizeList`.
       getter fixed_list_size : UInt32
+      # Extension type identifier when `#tag` is `DTypeTag::Extension`.
       getter ext_id : String?
+      # Underlying physical storage type when `#tag` is `DTypeTag::Extension`.
       getter ext_storage : DType?
+      # Extension-specific binary metadata payload when `#tag` is `DTypeTag::Extension`.
       getter ext_metadata : Bytes
 
+      # Creates a `DType` directly from its constituent fields.
+      # Prefer the typed factory constructors (`.primitive`, `.utf8`, `.struct`, etc.).
       def initialize(
         @tag : DTypeTag,
         @nullable : Bool = true,
@@ -117,46 +163,57 @@ module Arrow
       )
       end
 
+      # Returns the nullable `Null` logical type.
       def self.null : DType
         new(DTypeTag::Null, nullable: true)
       end
 
+      # Returns a `Bool` logical type.
       def self.bool(nullable : Bool = true) : DType
         new(DTypeTag::Bool, nullable: nullable)
       end
 
+      # Returns a `Primitive` logical type for `ptype`.
       def self.primitive(ptype : PType, nullable : Bool = true) : DType
         new(DTypeTag::Primitive, nullable: nullable, ptype: ptype)
       end
 
+      # Returns a `Decimal` logical type with the given `precision` and `scale`.
       def self.decimal(precision : UInt8, scale : Int8, nullable : Bool = true) : DType
         new(DTypeTag::Decimal, nullable: nullable, decimal_precision: precision, decimal_scale: scale)
       end
 
+      # Returns a `Utf8` string logical type.
       def self.utf8(nullable : Bool = true) : DType
         new(DTypeTag::Utf8, nullable: nullable)
       end
 
+      # Returns a `Binary` byte-string logical type.
       def self.binary(nullable : Bool = true) : DType
         new(DTypeTag::Binary, nullable: nullable)
       end
 
+      # Returns a `Struct` logical type with child field `names` and `dtypes`.
       def self.struct(names : Array(String), dtypes : Array(DType), nullable : Bool = false) : DType
         new(DTypeTag::Struct, nullable: nullable, field_names: names, field_dtypes: dtypes)
       end
 
+      # Returns a variable-length `List` logical type containing `element_dtype`.
       def self.list(element_dtype : DType, nullable : Bool = true) : DType
         new(DTypeTag::List, nullable: nullable, element_dtype: element_dtype)
       end
 
+      # Returns a `FixedSizeList` logical type containing `size` elements of `element_dtype`.
       def self.fixed_size_list(element_dtype : DType, size : UInt32, nullable : Bool = true) : DType
         new(DTypeTag::FixedSizeList, nullable: nullable, element_dtype: element_dtype, fixed_list_size: size)
       end
 
+      # Returns an `Extension` logical type identified by `id` backed by `storage` and optional `metadata`.
       def self.extension(id : String, storage : DType, metadata : Bytes = Bytes.empty) : DType
         new(DTypeTag::Extension, nullable: storage.nullable?, ext_id: id, ext_storage: storage, ext_metadata: metadata)
       end
 
+      # Returns a nullable variant of this `DType` (or `self` if already nullable).
       def as_nullable : DType
         return self if @nullable
         if @tag.extension? && (st = @ext_storage)
@@ -178,6 +235,7 @@ module Arrow
         )
       end
 
+      # Returns a copy of this `DType` with its nullability flag set to `nullable`.
       def with_nullability(nullable : Bool) : DType
         return self if @nullable == nullable
         DType.new(
@@ -187,11 +245,12 @@ module Arrow
         )
       end
 
+      # Unwraps an `Extension` type to its physical storage `DType`, returning `self` for non-extensions.
       def storage_dtype : DType
         @tag.extension? ? (@ext_storage || self) : self
       end
 
-      # Vortex TimeUnit byte (0=ns, 1=µs, 2=ms, 3=s, 4=days) <-> Arrow::TimeUnit
+      # Encodes an `Arrow::TimeUnit` as its Vortex temporal wire byte (`0=ns, 1=µs, 2=ms, 3=s`).
       def self.to_vortex_time_unit(unit : Arrow::TimeUnit) : UInt8
         case unit
         when .nanosecond?  then 0_u8
@@ -202,6 +261,7 @@ module Arrow
         end
       end
 
+      # Decodes a Vortex temporal wire byte (`0=ns, 1=µs, 2=ms, 3=s`) into an `Arrow::TimeUnit`.
       def self.from_vortex_time_unit(code : UInt8) : Arrow::TimeUnit
         case code
         when 0_u8 then Arrow::TimeUnit::Nanosecond
@@ -270,6 +330,7 @@ module Arrow
         end
       end
 
+      # Converts a top-level Vortex `Struct` `DType` into an `Arrow::Schema`.
       def to_schema : Arrow::Schema
         raise Error.new("Expected top-level Vortex Struct DType, got #{@tag}") unless @tag.struct?
         fields = Array(Arrow::Field).new(@field_names.size) do |i|
@@ -279,6 +340,7 @@ module Arrow
         Arrow::Schema.new(fields)
       end
 
+      # Converts this Vortex `DType` into its corresponding `Arrow::DataType`.
       def to_data_type : Arrow::DataType
         case @tag
         when .null?   then Arrow::DataType.null
@@ -339,6 +401,7 @@ module Arrow
         b.finish(write_fb(b))
       end
 
+      # :nodoc:
       def write_fb(b : FB::Builder) : UInt32
         payload_off = case @tag
                       when .null?
@@ -405,10 +468,12 @@ module Arrow
         b.end_object
       end
 
+      # Deserializes a `DType` from a `dtype.fbs` FlatBuffer byte slice.
       def self.from_flatbuffer(bytes : Bytes) : DType
         read_fb(FB::Table.root(bytes))
       end
 
+      # :nodoc:
       def self.read_fb(t : FB::Table) : DType
         tag = DTypeTag.from_value(t.get_u8(0))
         payload = t.get_table(1) || raise Error.new("Missing Vortex DType union payload for #{tag}")

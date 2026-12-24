@@ -8,41 +8,77 @@ require "./fastlanes"
 
 module Arrow
   module Vortex
-    # Official Vortex 0.76.0 array encoding Wire IDs (`Footer.array_specs`).
-    ENC_CONSTANT        = "vortex.constant"
-    ENC_PRIMITIVE       = "vortex.primitive"
-    ENC_BOOL            = "vortex.bool"
-    ENC_BYTEBOOL        = "vortex.bytebool"
-    ENC_NULL            = "vortex.null"
-    ENC_VARBINVIEW      = "vortex.varbinview"
-    ENC_VARBIN          = "vortex.varbin"
-    ENC_STRUCT          = "vortex.struct"
-    ENC_LIST            = "vortex.list"
-    ENC_LISTVIEW        = "vortex.listview"
+    # Official Vortex 0.76.0 array encoding Wire ID for constant-value arrays (`Footer.array_specs`).
+    ENC_CONSTANT = "vortex.constant"
+    # Wire ID for canonical primitive numeric arrays (`Footer.array_specs`).
+    ENC_PRIMITIVE = "vortex.primitive"
+    # Wire ID for bit-packed canonical boolean arrays (`Footer.array_specs`).
+    ENC_BOOL = "vortex.bool"
+    # Wire ID for byte-per-element boolean arrays (`Footer.array_specs`).
+    ENC_BYTEBOOL = "vortex.bytebool"
+    # Wire ID for all-null arrays (`Footer.array_specs`).
+    ENC_NULL = "vortex.null"
+    # Wire ID for German-string `VarBinView` arrays (`Footer.array_specs`).
+    ENC_VARBINVIEW = "vortex.varbinview"
+    # Wire ID for offset-based `VarBin` string/binary arrays (`Footer.array_specs`).
+    ENC_VARBIN = "vortex.varbin"
+    # Wire ID for canonical struct arrays (`Footer.array_specs`).
+    ENC_STRUCT = "vortex.struct"
+    # Wire ID for offset-based variable-length list arrays (`Footer.array_specs`).
+    ENC_LIST = "vortex.list"
+    # Wire ID for offset+size `ListView` arrays (`Footer.array_specs`).
+    ENC_LISTVIEW = "vortex.listview"
+    # Wire ID for fixed-size list arrays (`Footer.array_specs`).
     ENC_FIXED_SIZE_LIST = "vortex.fixed_size_list"
-    ENC_EXT             = "vortex.ext"
-    ENC_MASKED          = "vortex.masked"
-    ENC_CHUNKED         = "vortex.chunked"
-    ENC_RUNEND          = "vortex.runend"
-    ENC_DICT            = "vortex.dict"
-    ENC_SEQUENCE        = "vortex.sequence"
-    ENC_SPARSE          = "vortex.sparse"
-    ENC_DATETIMEPARTS   = "vortex.datetimeparts"
-    ENC_ZIGZAG          = "vortex.zigzag"
-    ENC_FL_BITPACKED    = "fastlanes.bitpacked"
-    ENC_FL_FOR          = "fastlanes.for"
-    ENC_FL_DELTA        = "fastlanes.delta"
-    ENC_FL_RLE          = "fastlanes.rle"
-    ENC_ZSTD            = "vortex.zstd"
-    ENC_ZSTD_BUFFERS    = "vortex.zstd_buffers"
-    ENC_FSST            = "vortex.fsst"
-    ENC_ALP             = "vortex.alp"
-    ENC_ALPRD           = "vortex.alprd"
-    ENC_PCO             = "vortex.pco"
-    ENC_DECIMAL         = "vortex.decimal"
+    # Wire ID for logical extension wrapper arrays (`Footer.array_specs`).
+    ENC_EXT = "vortex.ext"
+    # Wire ID for masked validity wrapper arrays (`Footer.array_specs`).
+    ENC_MASKED = "vortex.masked"
+    # Wire ID for chunked multi-child arrays (`Footer.array_specs`).
+    ENC_CHUNKED = "vortex.chunked"
+    # Wire ID for run-end encoded arrays (`Footer.array_specs`).
+    ENC_RUNEND = "vortex.runend"
+    # Wire ID for dictionary-encoded arrays (`Footer.array_specs`).
+    ENC_DICT = "vortex.dict"
+    # Wire ID for arithmetic sequence arrays (`Footer.array_specs`).
+    ENC_SEQUENCE = "vortex.sequence"
+    # Wire ID for sparse fill-value + patches arrays (`Footer.array_specs`).
+    ENC_SPARSE = "vortex.sparse"
+    # Wire ID for split days/seconds/subseconds temporal arrays (`Footer.array_specs`).
+    ENC_DATETIMEPARTS = "vortex.datetimeparts"
+    # Wire ID for zigzag-encoded signed integer arrays (`Footer.array_specs`).
+    ENC_ZIGZAG = "vortex.zigzag"
+    # Wire ID for FastLanes bit-packed integer arrays (`Footer.array_specs`).
+    ENC_FL_BITPACKED = "fastlanes.bitpacked"
+    # Wire ID for FastLanes frame-of-reference (FOR) arrays (`Footer.array_specs`).
+    ENC_FL_FOR = "fastlanes.for"
+    # Wire ID for FastLanes delta-encoded integer arrays (`Footer.array_specs`).
+    ENC_FL_DELTA = "fastlanes.delta"
+    # Wire ID for FastLanes run-length encoded arrays (`Footer.array_specs`).
+    ENC_FL_RLE = "fastlanes.rle"
+    # Wire ID for Zstandard frame-compressed arrays (`Footer.array_specs`).
+    ENC_ZSTD = "vortex.zstd"
+    # Wire ID for Zstandard buffer-compressed arrays (`Footer.array_specs`).
+    ENC_ZSTD_BUFFERS = "vortex.zstd_buffers"
+    # Wire ID for FSST symbol-compressed string arrays (`Footer.array_specs`).
+    ENC_FSST = "vortex.fsst"
+    # Wire ID for ALP floating-point encoded arrays (`Footer.array_specs`).
+    ENC_ALP = "vortex.alp"
+    # Wire ID for ALP-RD floating-point encoded arrays (`Footer.array_specs`).
+    ENC_ALPRD = "vortex.alprd"
+    # Wire ID for Pco (Pcodec) compressed numeric arrays (`Footer.array_specs`).
+    ENC_PCO = "vortex.pco"
+    # Wire ID for fixed-precision decimal arrays (`Footer.array_specs`).
+    ENC_DECIMAL = "vortex.decimal"
 
     # Compression strategy controlling how `Arrow::Vortex::Codec` and
     # `Arrow::Vortex::Writer` choose encodings for column chunks.
+    #
+    # ```
+    # opts = Arrow::Vortex::WriterOptions.new(
+    #   strategy: Arrow::Vortex::CompressionStrategy::Auto,
+    # )
+    # ```
     enum CompressionStrategy : UInt8
       # BtrBlocks-style adaptive cascading compressor (Constant -> RunEnd -> Dict -> FOR+BitPacked / Zstd -> Canonical).
       Auto = 0
@@ -53,16 +89,25 @@ module Arrow
     end
 
     # Registry interning encoding string IDs into compact `UInt16` indices for `Footer.array_specs`.
+    #
+    # ```
+    # reg = Arrow::Vortex::EncodingRegistry.new
+    # idx = reg.intern(Arrow::Vortex::ENC_PRIMITIVE)
+    # reg.resolve(idx) # => "vortex.primitive"
+    # ```
     class EncodingRegistry
+      # Ordered list of interned encoding ID strings indexed by their `UInt16` code.
       getter ids : Array(String)
       @index : Hash(String, UInt16)
 
+      # Creates an `EncodingRegistry`, optionally pre-populated with `initial` encoding IDs.
       def initialize(initial : Array(String) = [] of String)
         @ids = initial.dup
         @index = Hash(String, UInt16).new
         @ids.each_with_index { |id, i| @index[id] = i.to_u16 }
       end
 
+      # Interns `id` and returns its compact `UInt16` registry index.
       def intern(id : String) : UInt16
         if idx = @index[id]?
           return idx
@@ -73,6 +118,7 @@ module Arrow
         idx
       end
 
+      # Resolves `idx` back to its interned encoding string ID, raising `Error` if unknown.
       def resolve(idx : UInt16) : String
         @ids[idx.to_i]? || raise Error.new("Unknown Vortex array encoding index: #{idx}")
       end
@@ -81,10 +127,14 @@ module Arrow
     # Buffer descriptor entry matching `array.fbs::Buffer` (8-byte inline FlatBuffers struct).
     # Optionally owns an off-GC `AlignedBuffer` released after the segment is serialized.
     struct BufferEntry
+      # Raw byte slice backing this segment buffer.
       getter data : Bytes
+      # Power-of-two byte alignment exponent (`2^alignment_exponent`).
       getter alignment_exponent : UInt8
+      # Optional off-GC `Arrow::AlignedBuffer` owned by this entry and freed on `#release`.
       getter owned_buffer : Arrow::AlignedBuffer?
 
+      # Creates a `BufferEntry` for `data` with optional `alignment_exponent` and `owned_buffer`.
       def initialize(
         @data : Bytes,
         @alignment_exponent : UInt8 = 0_u8,
@@ -92,18 +142,30 @@ module Arrow
       )
       end
 
+      # Releases `#owned_buffer`, if present.
       def release : Nil
         @owned_buffer.try(&.release)
       end
     end
 
     # FlatBuffers-serializable Vortex 0.76 `ArrayNode` (`array.fbs::ArrayNode`).
+    #
+    # ```
+    # reg = Arrow::Vortex::EncodingRegistry.new
+    # node = Arrow::Vortex::ArrayNode.new(reg.intern(Arrow::Vortex::ENC_PRIMITIVE), buffers: [0_u16])
+    # reg.resolve(node.encoding_idx) # => "vortex.primitive"
+    # ```
     class ArrayNode
+      # Index into `Footer.array_specs` / `EncodingRegistry` identifying this node's encoding.
       getter encoding_idx : UInt16
+      # Encoding-specific Protobuf metadata bytes.
       getter metadata : Bytes
+      # Child encoding tree nodes (e.g., codes/values, validity, or patches).
       getter children : Array(ArrayNode)
+      # Indices into the enclosing segment's buffer table owned by this node.
       getter buffers : Array(UInt16)
 
+      # Creates an `ArrayNode` with the given encoding index, metadata, child nodes, and buffer indices.
       def initialize(
         @encoding_idx : UInt16,
         @metadata : Bytes = Bytes.empty,
@@ -112,6 +174,7 @@ module Arrow
       )
       end
 
+      # :nodoc:
       def write_fb(b : FB::Builder) : UInt32
         meta_off = @metadata.empty? ? 0_u32 : b.create_byte_vector(@metadata)
         child_offs = @children.map { |c| c.write_fb(b) }
@@ -133,6 +196,7 @@ module Arrow
         b.end_object
       end
 
+      # :nodoc:
       def self.read_fb(t : FB::Table) : ArrayNode
         enc_idx = t.get_u16(0)
         meta = t.get_byte_vector(1) || Bytes.empty
@@ -158,6 +222,14 @@ module Arrow
     # Official Vortex 0.76 `SerializedArray` segment codec:
     # `[aligned buffers...][table Array FlatBuffer][u32 LE fb_length]`
     # Also supports reading external `array_encoding_tree` from `FlatLayoutMetadata`.
+    #
+    # ```
+    # reg = Arrow::Vortex::EncodingRegistry.new
+    # node = Arrow::Vortex::ArrayNode.new(reg.intern(Arrow::Vortex::ENC_NULL))
+    # seg = Arrow::Vortex::ArraySegmentCodec.pack(node, [] of Arrow::Vortex::BufferEntry)
+    # unpacked_node, unpacked_bufs = Arrow::Vortex::ArraySegmentCodec.unpack(seg)
+    # unpacked_node.encoding_idx == node.encoding_idx # => true
+    # ```
     module ArraySegmentCodec
       extend self
 
@@ -212,6 +284,8 @@ module Arrow
         (data_size + fb_bytes.size + 4).to_u32
       end
 
+      # Packs `root` and `buffers` into a single `SerializedArray` segment byte slice
+      # containing aligned buffers, the `array.fbs::Array` FlatBuffer, and its 4-byte LE length.
       def pack(root : ArrayNode, buffers : Array(BufferEntry)) : Bytes
         paddings = Array(UInt16).new(buffers.size)
         data_size = 0
@@ -263,6 +337,8 @@ module Arrow
         packed
       end
 
+      # Unpacks a `SerializedArray` `segment` (and optional external `inline_array_tree`
+      # from `FlatLayoutMetadata`) into its root `ArrayNode` and ordered buffer slices.
       def unpack(segment : Bytes, inline_array_tree : Bytes? = nil) : {ArrayNode, Array(Bytes)}
         fb_slice, data_slice = if tree = inline_array_tree
                                  {tree, segment}
@@ -308,11 +384,32 @@ module Arrow
     end
 
     # Complete Vortex 0.76.0 wire-compatible encoder & decoder.
+    #
+    # ```
+    # pool = Arrow::MemoryPool.new
+    # col = Arrow::Int64Array.from_values([10_i64, 20_i64, 30_i64], pool: pool)
+    # dtype = Arrow::Vortex::DType.primitive(Arrow::Vortex::PType::I64, nullable: false)
+    # reg = Arrow::Vortex::EncodingRegistry.new
+    # begin
+    #   seg = Arrow::Vortex::Codec.encode_segment(col, dtype, reg, pool: pool)
+    #   decoded = Arrow::Vortex::Codec.decode_segment(seg, dtype, 3, reg, pool)
+    #   begin
+    #     decoded.as(Arrow::Int64Array).to_a # => [10_i64, 20_i64, 30_i64]
+    #   ensure
+    #     decoded.release
+    #   end
+    # ensure
+    #   col.release
+    # end
+    # ```
     module Codec
       extend self
 
+      # Maximum recursive cascading encoding depth allowed during adaptive compression.
       MAX_CASCADE_DEPTH = 3
 
+      # Encodes `col` (with logical type `dtype`) into a packed Vortex `SerializedArray`
+      # segment, interning any used encoding IDs into `registry`.
       def encode_segment(
         col : Arrow::ColumnArray,
         dtype : DType,
@@ -330,6 +427,9 @@ module Arrow
         end
       end
 
+      # Decodes a packed Vortex `SerializedArray` `segment` (or a slice starting at
+      # `start_row` of length `slice_len` / `max_rows`) into a newly allocated
+      # `Arrow::ColumnArray` owned by the caller.
       def decode_segment(
         segment : Bytes,
         dtype : DType,
@@ -3977,6 +4077,8 @@ module Arrow
         end
       end
 
+      # Materializes a dictionary-encoded column by gathering `vals` at indices given
+      # by `codes`, preserving combined null validity across `len` output rows.
       def gather_dict(
         codes : Arrow::ColumnArray,
         vals : Arrow::ColumnArray,
@@ -7854,6 +7956,7 @@ module Arrow
         end
       end
 
+      # Allocates an empty (0-length) `Arrow::ColumnArray` matching `dtype` from `pool`.
       def build_empty_array(dtype : DType, pool : Arrow::MemoryPool) : Arrow::ColumnArray
         Arrow::ColumnArray.empty(dtype.to_data_type, pool)
       end

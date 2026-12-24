@@ -3,9 +3,7 @@ require "./dtype"
 
 module Arrow
   module Vortex
-    # Thin Protobuf 3 wire reader/writer facade delegating to `Protobuf::SliceReader`,
-    # `Protobuf::FastWriter`, and `Protobuf::Writer` (with bounds-checked varint & skip
-    # handling and `Arrow::Vortex::Error` error translation).
+    # :nodoc:
     module Proto
       @[AlwaysInline]
       def self.encode(& : ::Protobuf::FastWriterRef ->) : Bytes
@@ -158,6 +156,13 @@ module Arrow
     end
 
     # Decoded `vortex.scalar.ScalarValue` (`vortex-proto-0.76.0/proto/scalar.proto`).
+    #
+    # ```
+    # scalar = Arrow::Vortex::VortexScalar.from_i64(42_i64)
+    # bytes = scalar.to_proto
+    # decoded = Arrow::Vortex::VortexScalar.from_proto(bytes)
+    # decoded.as_i64 # => 42_i64
+    # ```
     struct VortexScalar
       # Discriminant identifying the active variant stored in a `VortexScalar`.
       enum Kind
@@ -173,16 +178,27 @@ module Arrow
         F16
       end
 
+      # Active variant discriminant.
       getter kind : Kind
+      # Stored boolean value when `#kind` is `Kind::Bool`.
       getter bool_val : Bool = false
+      # Stored signed 64-bit integer when `#kind` is `Kind::Int64`.
       getter i64_val : Int64 = 0_i64
+      # Stored unsigned 64-bit integer (or raw `F16` bits) when `#kind` is `Kind::UInt64` or `Kind::F16`.
       getter u64_val : UInt64 = 0_u64
+      # Stored 32-bit float when `#kind` is `Kind::Float32`.
       getter f32_val : Float32 = 0.0_f32
+      # Stored 64-bit float when `#kind` is `Kind::Float64`.
       getter f64_val : Float64 = 0.0_f64
+      # Stored UTF-8 string when `#kind` is `Kind::String`.
       getter str_val : String = ""
+      # Stored binary payload when `#kind` is `Kind::Bytes`.
       getter bytes_val : Bytes = Bytes.empty
+      # Stored nested scalar elements when `#kind` is `Kind::List`.
       getter list_val : Array(VortexScalar) = [] of VortexScalar
 
+      # Creates a `VortexScalar` directly with the given `kind` and payload fields.
+      # Prefer the typed constructors (`.from_i64`, `.from_string`, `.null`, etc.).
       def initialize(
         @kind : Kind,
         @bool_val : Bool = false,
@@ -196,94 +212,117 @@ module Arrow
       )
       end
 
+      # Returns `true` if this scalar represents a SQL/Vortex null value.
       def null? : Bool
         @kind.null?
       end
 
+      # Returns a null `VortexScalar`.
       def self.null : VortexScalar
         new(Kind::Null)
       end
 
+      # Creates a boolean `VortexScalar`.
       def self.from_bool(v : Bool) : VortexScalar
         new(Kind::Bool, bool_val: v)
       end
 
+      # Creates a signed 64-bit integer `VortexScalar`.
       def self.from_i64(v : Int64) : VortexScalar
         new(Kind::Int64, i64_val: v)
       end
 
+      # Creates an unsigned 64-bit integer `VortexScalar`.
       def self.from_u64(v : UInt64) : VortexScalar
         new(Kind::UInt64, u64_val: v)
       end
 
+      # Creates a 32-bit floating-point `VortexScalar`.
       def self.from_f32(v : Float32) : VortexScalar
         new(Kind::Float32, f32_val: v)
       end
 
+      # Creates a 64-bit floating-point `VortexScalar`.
       def self.from_f64(v : Float64) : VortexScalar
         new(Kind::Float64, f64_val: v)
       end
 
+      # Creates a UTF-8 string `VortexScalar`.
       def self.from_string(v : String) : VortexScalar
         new(Kind::String, str_val: v)
       end
 
+      # Creates a binary `VortexScalar`.
       def self.from_bytes(v : Bytes) : VortexScalar
         new(Kind::Bytes, bytes_val: v)
       end
 
+      # Alias for `.from_bool`.
       def self.bool(v : Bool) : VortexScalar
         from_bool(v)
       end
 
+      # Alias for `.from_i64`.
       def self.int(v : Int64) : VortexScalar
         from_i64(v)
       end
 
+      # Alias for `.from_u64`.
       def self.uint(v : UInt64) : VortexScalar
         from_u64(v)
       end
 
+      # Alias for `.from_f32`.
       def self.f32(v : Float32) : VortexScalar
         from_f32(v)
       end
 
+      # Alias for `.from_f64`.
       def self.f64(v : Float64) : VortexScalar
         from_f64(v)
       end
 
+      # Alias for `.from_string`.
       def self.utf8(v : String) : VortexScalar
         from_string(v)
       end
 
+      # Alias for `.from_bytes`.
       def self.bytes(v : Bytes) : VortexScalar
         from_bytes(v)
       end
 
+      # Returns the boolean payload.
       def as_bool : Bool
         @bool_val
       end
 
+      # Returns the signed 64-bit integer payload.
       def as_i64 : Int64
         @i64_val
       end
 
+      # Returns the unsigned 64-bit integer payload.
       def as_u64 : UInt64
         @u64_val
       end
 
+      # Returns the 32-bit float payload.
       def as_f32 : Float32
         @f32_val
       end
 
+      # Returns the 64-bit float payload.
       def as_f64 : Float64
         @f64_val
       end
 
+      # Returns the binary payload (or UTF-8 byte slice when `#kind` is `Kind::String`).
       def as_bytes : Bytes
         @kind.bytes? ? @bytes_val : @str_val.to_slice
       end
 
+      # Serializes this scalar as a `vortex.scalar.ScalarValue` Protobuf message.
       def to_proto : Bytes
         Proto.encode do |w|
           case @kind
@@ -313,6 +352,7 @@ module Arrow
         end
       end
 
+      # Decodes a `VortexScalar` from a `vortex.scalar.ScalarValue` Protobuf byte slice.
       def self.from_proto(bytes : Bytes) : VortexScalar
         return VortexScalar.null if bytes.empty?
         r = ::Protobuf::SliceReader.new(bytes)
@@ -358,15 +398,23 @@ module Arrow
       end
     end
 
-    # Shared `PatchesMetadata` (`vortex-array-0.76.0/src/patches.rs`).
+    # Shared `PatchesMetadata` (`vortex-array-0.76.0/src/patches.rs`) describing
+    # sparse exception patches attached to encodings such as BitPacked and ALP.
     struct PatchesMeta
+      # Number of patch entries.
       getter len : UInt64
+      # Starting logical row offset applied to patch indices.
       getter offset : UInt64
+      # Primitive integer type of the patch index child array.
       getter indices_ptype : PType
+      # Optional number of chunk-offset entries for chunk-indexed patches.
       getter chunk_offsets_len : UInt64?
+      # Optional primitive integer type of the chunk-offset child array.
       getter chunk_offsets_ptype : PType?
+      # Optional starting row offset within the first patch chunk.
       getter offset_within_chunk : UInt64?
 
+      # Creates a `PatchesMeta` descriptor.
       def initialize(
         @len : UInt64 = 0_u64,
         @offset : UInt64 = 0_u64,
@@ -377,6 +425,7 @@ module Arrow
       )
       end
 
+      # Decodes a `PatchesMeta` from its Protobuf wire representation.
       def self.from_proto(bytes : Bytes) : PatchesMeta
         len = 0_u64
         offset = 0_u64

@@ -15,13 +15,29 @@ require "./layout"
 module Arrow
   module Vortex
     # Configuration options for writing `.vortex` files.
+    #
+    # ```
+    # opts = Arrow::Vortex::WriterOptions.new(
+    #   chunk_rows: 65_536,
+    #   alignment_exponent: 6_u8,
+    #   strategy: Arrow::Vortex::CompressionStrategy::Auto,
+    #   write_zone_maps: true,
+    # )
+    # opts.alignment_bytes # => 64
+    # ```
     struct WriterOptions
+      # Target number of rows per physical chunk.
       getter chunk_rows : Int32
+      # Power-of-two segment byte alignment exponent (default `6_u8` = 64-byte alignment).
       getter alignment_exponent : UInt8
+      # Compression strategy used when encoding column chunks.
       getter strategy : CompressionStrategy
+      # Returns `true` if per-column `vortex.zoned` min/max/null_count statistics are written.
       getter? write_zone_maps : Bool
+      # Optional `Fiber::ExecutionContext` enabling parallel multi-column / multi-chunk encoding.
       getter execution_context : Fiber::ExecutionContext?
 
+      # Creates a `WriterOptions` configuration.
       def initialize(
         @chunk_rows : Int32 = 65_536,
         @alignment_exponent : UInt8 = 6_u8, # 2^6 = 64-byte alignment
@@ -31,31 +47,50 @@ module Arrow
       )
       end
 
+      # Returns the segment alignment in bytes (`1 << #alignment_exponent`).
       def alignment_bytes : Int32
         1 << @alignment_exponent.to_i32
       end
     end
 
     # Decoded `.vortex` 0.76.0 file metadata loaded from the file tail.
+    #
+    # ```
+    # meta = Arrow::Vortex::Reader.read_metadata(io)
+    # meta.num_rows
+    # meta.num_chunks
+    # meta.schema.column_names
+    # ```
     class FileMetadata
       include Arrow::File::Metadata
 
+      # Container wire format version read from the EOF trailer (`FORMAT_VERSION`).
       getter version : UInt16
+      # Decoded file-tail `Postscript` locating `dtype`, `layout`, `statistics`, and `footer`.
       getter postscript : Postscript
+      # Decoded `Footer` containing interned encoding specs and the segment table.
       getter footer : Footer
+      # Decoded top-level Vortex `Struct` logical `DType`.
       getter dtype : DType
       getter schema : Arrow::Schema
+      # Root `LayoutNode` describing the physical layout tree of the file.
       getter layout : LayoutNode
+      # Interned array encoding registry built from `#footer`'s `array_specs`.
       getter array_registry : EncodingRegistry
+      # Interned layout encoding registry built from `#footer`'s `layout_specs`.
       getter layout_registry : EncodingRegistry
+      # Logical `{start_row, end_row}` ranges for every physical chunk in the file.
       getter chunk_ranges : Array({Int64, Int64})
+      # Total number of logical rows in the file.
       getter num_rows : Int64
+      # Optional cached byte size of the backing file (used for bounds validation).
       getter file_size : Int64?
 
       @zone_map_mutex = Sync::RWLock.new
       @zone_map_cache = Hash(Int32, CachedZoneMap?).new
       @custom_wrapper_indices : Array(UInt16)
 
+      # Creates a `FileMetadata` from the decoded trailer, `Postscript`, `Footer`, `DType`, and `LayoutNode`.
       def initialize(
         @version : UInt16,
         @postscript : Postscript,
@@ -77,6 +112,8 @@ module Arrow
         @chunk_ranges = compute_chunk_ranges
       end
 
+      # Returns `true` if `node` uses a custom transparent wrapper layout registered
+      # via `Arrow::Vortex.register_transparent_layout`.
       @[AlwaysInline]
       def transparent_wrapper?(node : LayoutNode) : Bool
         !@custom_wrapper_indices.empty? && @custom_wrapper_indices.includes?(node.encoding_idx)
@@ -114,6 +151,8 @@ module Arrow
         [{0_i64, @num_rows}]
       end
 
+      # Looks up cached off-pool `CachedZoneMap`s for `col_indices`, returning
+      # `{found_maps, missing_col_indices}`.
       def lookup_cached_zone_maps(col_indices : Array(Int32)) : {Hash(Int32, CachedZoneMap), Array(Int32)}
         found = {} of Int32 => CachedZoneMap
         missing = [] of Int32
@@ -131,6 +170,8 @@ module Arrow
         {found, missing}
       end
 
+      # Stores decoded `CachedZoneMap`s for `requested` column indices into the thread-safe cache.
+      # Columns present in `requested` but absent from `loaded` are negatively cached as `nil`.
       def store_cached_zone_maps(requested : Array(Int32), loaded : Hash(Int32, CachedZoneMap)) : Nil
         @zone_map_mutex.write do
           requested.each do |ci|
@@ -139,6 +180,7 @@ module Arrow
         end
       end
 
+      # Returns the number of physical chunks (`#chunk_ranges.size`) in this file.
       def num_chunks : Int32
         @chunk_ranges.size
       end
@@ -151,10 +193,12 @@ module Arrow
         @chunk_ranges.size
       end
 
+      # Returns the `SegmentSpec` for `seg_id`, raising `Error` if out of range.
       def segment_spec(seg_id : UInt32) : SegmentSpec
         @footer.segment_specs[seg_id.to_i]? || raise Error.new("Invalid Vortex SegmentId #{seg_id}")
       end
 
+      # Resolves `node.encoding_idx` to its layout wire ID string (e.g. `"vortex.flat"`).
       def layout_id(node : LayoutNode) : String
         @layout_registry.resolve(node.encoding_idx)
       end
@@ -312,6 +356,15 @@ module Arrow
       @bytes_written : UInt64 = 0_u64
       @closed : Bool = false
 
+      # Creates a streaming `.vortex` writer writing to `io` for `schema` with `options`,
+      # immediately emitting the leading 4-byte `VTXF` magic header.
+      #
+      # ```
+      # io = IO::Memory.new
+      # writer = Arrow::Vortex::Writer.new(io, schema)
+      # writer.write_batch(batch, pool)
+      # total_rows = writer.finish(pool)
+      # ```
       def initialize(@io : IO, @schema : Arrow::Schema, @options : WriterOptions = WriterOptions.new)
         @dtype = DType.from_schema(@schema)
         @array_registry = EncodingRegistry.new
@@ -330,6 +383,11 @@ module Arrow
       # Streams batches from `stream` into a `.vortex` container written to `io`,
       # coalescing batches into `options.chunk_rows`-sized chunks, releasing each
       # consumed batch, and returning total rows written.
+      #
+      # ```
+      # stream = Arrow::ArrayBatchStream.from_retained(schema, [batch])
+      # written = Arrow::Vortex::Writer.write_stream(stream, io, pool)
+      # ```
       def self.write_stream(
         stream : Arrow::BatchStream,
         io : IO,
@@ -381,6 +439,8 @@ module Arrow
         writer.finish(pool)
       end
 
+      # Encodes and writes `batch` to the `.vortex` stream without taking ownership of `batch`.
+      # Large batches are automatically split into `options.chunk_rows`-sized chunks.
       def write_batch(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool = Arrow::MemoryPool.default) : Nil
         raise Error.new("Vortex Writer already finished") if @closed
         dense = batch.selection ? Arrow::Kernels.concat_batches([batch], @schema, pool) : batch.retain
@@ -1218,7 +1278,9 @@ module Arrow
     module Reader
       extend self
 
-      MAX_SEGMENT_BYTES              = 256 * 1024 * 1024
+      # Maximum physical byte size permitted for a single `.vortex` segment (256 MiB).
+      MAX_SEGMENT_BYTES = 256 * 1024 * 1024
+      # Maximum decompressed byte size permitted for a single `.vortex` segment (512 MiB).
       MAX_DECOMPRESSED_SEGMENT_BYTES = 512 * 1024 * 1024
 
       private def known_io_size(io : IO) : Int64?
@@ -1277,6 +1339,7 @@ module Arrow
         @segments = Hash(UInt32, {Arrow::AlignedBuffer, Int32}).new
         @woken = Atomic(Bool).new(false)
 
+        # Creates a scan-scoped IO and segment cache context for `(store, path)`.
         def initialize(@store : ::ObjectStore, @path : String)
         end
 
@@ -1293,12 +1356,15 @@ module Arrow
           {% end %}
         end
 
+        # Increments the active partition stream reference count on this scan context.
         def acquire_stream : Nil
           @mutex.write do
             @active_streams += 1
           end
         end
 
+        # Decrements the active stream reference count and releases all cached
+        # segment buffers and shared IO when the final stream finishes.
         def release_stream : Nil
           to_release : Array(Arrow::AlignedBuffer)? = nil
           io_to_close : IO? = nil
@@ -1342,6 +1408,8 @@ module Arrow
           end
         end
 
+        # Returns a retained `{buffer, byte_length}` pair for cached segment `seg_id`,
+        # or `nil` if not currently cached. Caller must call `.release` on the buffer.
         def get_retained(seg_id : UInt32) : {Arrow::AlignedBuffer, Int32}?
           @mutex.read do
             if entry = @segments[seg_id]?
@@ -1372,6 +1440,8 @@ module Arrow
         end
       end
 
+      # Returns `true` if `io` supports lock-free concurrent positional reads
+      # (`File` via `pread`, `MmapReadIO`, or `IO::Memory`).
       @[AlwaysInline]
       def thread_safe_io?(io : IO) : Bool
         {% if flag?(:unix) %}
@@ -1517,6 +1587,15 @@ module Arrow
       # Pushes `row_indices` directly into each column's layout & encoding decoders
       # (O(1) FastLanes single-element unpack, sparse FSST, sparse Dict, Sequence)
       # without materializing unrequested rows.
+      #
+      # ```
+      # taken = Arrow::Vortex::Reader.take_rows(io, meta, [0_i64, 5_i64, 9_i64], pool, projection: [0, 1])
+      # begin
+      #   taken.row_count # => 3
+      # ensure
+      #   taken.release
+      # end
+      # ```
       def take_rows(
         io : IO,
         metadata : FileMetadata,
@@ -1693,6 +1772,14 @@ module Arrow
 
       # Prunes chunk indices of `metadata` against `predicates` using `FileMetadata`'s
       # cached zone maps. Returns `{active_chunk_indices, pruned_count}`.
+      #
+      # ```
+      # active, pruned = Arrow::Vortex::Reader.prune_chunks_cached(
+      #   store, "sales.vortex", meta, meta.schema,
+      #   [Arrow::Vortex::ZonePredicate.gt("price", 250.0)],
+      #   pool,
+      # )
+      # ```
       def prune_chunks_cached(
         store : ::ObjectStore,
         path : String,
@@ -1725,6 +1812,7 @@ module Arrow
         {active, pruned}
       end
 
+      # Collects the unique column indices in `schema` referenced by `predicates`.
       def collect_zone_predicate_cols(predicates : Array(ZonePredicate), schema : Arrow::Schema) : Array(Int32)
         names = Set(String).new
         predicates.each { |p| p.collect_columns(names) }
@@ -1826,6 +1914,7 @@ module Arrow
         end
       end
 
+      # Reads, bounds-checks, and decompresses the physical segment described by `spec` from `io`.
       def read_segment_spec(io : IO, spec : SegmentSpec, compression_specs : Array(UInt8)? = nil) : Bytes
         validate_and_decode_segment(read_segment_raw(io, spec), spec, compression_specs)
       end
@@ -2811,6 +2900,8 @@ module Arrow
         {col, trunc}
       end
 
+      # Returns `base_schema` (or a new schema with updated field data types when
+      # dictionary preservation causes decoded column types in `cols` to differ).
       def schema_for_columns(
         base_schema : Arrow::Schema,
         cols : Array(Arrow::ColumnArray),
@@ -2894,6 +2985,24 @@ module Arrow
     # Supports column projection, zone-map-pruned chunk ranges, chunk-level row
     # clamping for small limits, `ReadMetrics` row-group accounting, and
     # deterministic dictionary cache cleanup on `#close` or end-of-stream.
+    #
+    # ```
+    # meta = Arrow::Vortex::Reader.read_metadata(io)
+    # stream = Arrow::Vortex::FileBatchStream.new(
+    #   io, meta, meta.schema, meta.chunk_ranges, (0...meta.schema.size).to_a, pool,
+    # )
+    # begin
+    #   while batch = stream.next_batch
+    #     begin
+    #       batch.row_count
+    #     ensure
+    #       batch.release
+    #     end
+    #   end
+    # ensure
+    #   stream.close
+    # end
+    # ```
     class FileBatchStream
       include Arrow::BatchStream
 
@@ -2911,6 +3020,7 @@ module Arrow
       @rows_emitted : Int64 = 0_i64
       @closed : Bool = false
 
+      # Creates a `FileBatchStream` reading `ranges` and projected `col_indices` from `io`.
       def initialize(
         @io : IO,
         @metadata : FileMetadata,
@@ -2989,8 +3099,10 @@ module Arrow
     class Format
       include Arrow::File::Format
 
+      # Default `WriterOptions` used by `#write_batches` and `#write_stream`.
       getter writer_options : WriterOptions
 
+      # Creates a Vortex `Format` handler configured with `writer_options`.
       def initialize(@writer_options : WriterOptions = WriterOptions.new)
       end
 

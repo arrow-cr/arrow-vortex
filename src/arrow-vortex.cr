@@ -17,6 +17,7 @@ require "./arrow/vortex/encodings"
 require "./arrow/vortex/layout"
 require "./arrow/vortex/file"
 
+# Apache Arrow for Crystal namespace.
 module Arrow
   # Vortex 0.76.0 wire-compatible columnar file format reader, writer,
   # cascading BtrBlocks-style codec suite, and `Arrow::File::Format`
@@ -51,6 +52,7 @@ module Arrow
   # end
   # ```
   module Vortex
+    # Semantic version of the `arrow-vortex` shard.
     VERSION = "0.1.0"
   end
 end
