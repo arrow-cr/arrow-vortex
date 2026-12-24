@@ -283,8 +283,18 @@ module Arrow
 
     # Pure-Crystal Vortex 0.76.0 wire-compatible `.vortex` container writer.
     # Emits `VTXF` magic, 64B-aligned `vortex.flat` segments, `vortex.struct` root with
-    # per-column `vortex.stats` (optional) -> `vortex.chunked` -> `vortex.flat`, exact
+    # per-column `vortex.zoned` (optional) -> `vortex.chunked` -> `vortex.flat`, exact
     # `DType`, `Layout`, `Footer`, `Postscript` FlatBuffers, and 8-byte EOF trailer.
+    #
+    # ```
+    # opts = Arrow::Vortex::WriterOptions.new(
+    #   chunk_rows: 65_536,
+    #   strategy: Arrow::Vortex::CompressionStrategy::Auto,
+    #   write_zone_maps: true,
+    # )
+    # io = IO::Memory.new
+    # rows = Arrow::Vortex::Writer.write_batches(schema, [batch], io, options: opts, pool: pool)
+    # ```
     class Writer
       @io : IO
       @schema : Arrow::Schema
@@ -317,6 +327,9 @@ module Arrow
         write_raw(MAGIC)
       end
 
+      # Streams batches from `stream` into a `.vortex` container written to `io`,
+      # coalescing batches into `options.chunk_rows`-sized chunks, releasing each
+      # consumed batch, and returning total rows written.
       def self.write_stream(
         stream : Arrow::BatchStream,
         io : IO,
@@ -351,6 +364,8 @@ module Arrow
         end
       end
 
+      # Writes `batches` into a `.vortex` container on `io` without taking
+      # ownership of the caller's batches, returning total rows written.
       def self.write_batches(
         schema : Arrow::Schema,
         batches : Array(Arrow::RecordBatch),
@@ -1190,6 +1205,16 @@ module Arrow
     # recursive layout evaluation (`vortex.struct`, `vortex.chunked`, `vortex.zoned`,
     # `vortex.stats`, `vortex.dict`, `vortex.flat`, and custom transparent wrappers),
     # column projection pushdown, zone-map pruning, and fast random-access slicing/point lookups.
+    #
+    # ```
+    # meta = Arrow::Vortex::Reader.read_metadata(io)
+    # slice = Arrow::Vortex::Reader.read_slice(io, meta, 0_i64, 100_i64, pool, projection: [0, 1])
+    # begin
+    #   slice.row_count
+    # ensure
+    #   slice.release
+    # end
+    # ```
     module Reader
       extend self
 
@@ -1379,6 +1404,8 @@ module Arrow
         end
       {% end %}
 
+      # Reads the Vortex EOF trailer, `Postscript`, `DType`, `LayoutNode`, and
+      # `Footer` from `io` without reading column data segments.
       def read_metadata(io : IO) : FileMetadata
         # Read 8-byte EOF trailer first (single tail read on RangeReadIO / S3):
         # [u16 version][u16 postscript_len]['VTXF']
@@ -2936,6 +2963,29 @@ module Arrow
     end
 
     # Uniform `Arrow::File::Format` implementation for Vortex (`.vortex`, `.vtx`) files.
+    #
+    # ```
+    # format = Arrow::Vortex::Format.new(
+    #   Arrow::Vortex::WriterOptions.new(strategy: Arrow::Vortex::CompressionStrategy::Auto),
+    # )
+    # io = IO::Memory.new
+    # format.write_batches(io, schema, [batch])
+    #
+    # meta = format.read_metadata(io)
+    # batches = format.read_all(
+    #   io,
+    #   Arrow::File::ReadOptions.new(
+    #     projection: [0],
+    #     predicates: [Arrow::Predicate.gte("id", 10_i64)],
+    #     pool: pool,
+    #   ),
+    # )
+    # begin
+    #   batches.sum(&.row_count)
+    # ensure
+    #   batches.each(&.release)
+    # end
+    # ```
     class Format
       include Arrow::File::Format
 
@@ -2952,6 +3002,8 @@ module Arrow
         [".vortex", ".vtx"]
       end
 
+      # Reads the Vortex EOF trailer, `Postscript`, `DType`, `LayoutNode`, and
+      # `Footer` from `io` without reading column data segments.
       def read_metadata(io : IO) : FileMetadata
         Reader.read_metadata(io)
       end

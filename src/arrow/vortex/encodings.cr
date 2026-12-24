@@ -41,6 +41,8 @@ module Arrow
     ENC_PCO             = "vortex.pco"
     ENC_DECIMAL         = "vortex.decimal"
 
+    # Compression strategy controlling how `Arrow::Vortex::Codec` and
+    # `Arrow::Vortex::Writer` choose encodings for column chunks.
     enum CompressionStrategy : UInt8
       # BtrBlocks-style adaptive cascading compressor (Constant -> RunEnd -> Dict -> FOR+BitPacked / Zstd -> Canonical).
       Auto = 0

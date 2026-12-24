@@ -14,6 +14,7 @@ module Arrow
         raise Error.new(ex.message)
       end
 
+      # Zero-copy Protobuf 3 wire reader over a `Bytes` slice with `Arrow::Vortex::Error` translation.
       struct Reader
         def initialize(bytes : Bytes)
           @r = ::Protobuf::SliceReader.new(bytes)
@@ -110,6 +111,7 @@ module Arrow
         end
       end
 
+      # Buffered Protobuf 3 wire writer delegating to `Protobuf::Writer`.
       class Writer
         @w = ::Protobuf::Writer.new
 
@@ -157,6 +159,7 @@ module Arrow
 
     # Decoded `vortex.scalar.ScalarValue` (`vortex-proto-0.76.0/proto/scalar.proto`).
     struct VortexScalar
+      # Discriminant identifying the active variant stored in a `VortexScalar`.
       enum Kind
         Null
         Bool

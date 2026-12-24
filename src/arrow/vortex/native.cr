@@ -2,6 +2,7 @@ require "zstd"
 
 module Arrow
   module Vortex
+    # :nodoc:
     @[Link(ldflags: "#{__DIR__}/../../../native/libvortex_pco_shim.a")]
     lib LibVortexPco
       fun vortex_pco_decompress(
@@ -86,9 +87,13 @@ module Arrow
       end
     end
 
+    # Pco (Pcodec) numerical decompression wrapper backed by the bundled
+    # Rust `native/pco_shim` static library (`libvortex_pco_shim.a`).
     module PcoCodec
       extend self
 
+      # Decompresses Pco-encoded chunks and pages for `ptype` into a contiguous
+      # little-endian byte buffer of `total_values * ptype.byte_width` bytes.
       def decompress(
         ptype : PType,
         header : Bytes,
