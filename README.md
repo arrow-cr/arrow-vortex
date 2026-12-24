@@ -19,7 +19,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   arrow-vortex:
     github: arrow-cr/arrow-vortex
-    branch: main
+    version: ~> 1.0.0
 ```
 
 **Native prerequisites:**

@@ -20,7 +20,7 @@ dependencies:
     branch: main
   zstd:
     github: compress-cr/zstd
-    branch: main
+    version: ~> 1.0.0
   flatbuffers:
     github: Qard/flatbuffers.cr
     branch: main
@@ -29,22 +29,22 @@ dependencies:
     branch: main
   arrow-array:
     github: arrow-cr/arrow-array
-    branch: main
+    version: ~> 1.0.0
   arrow-predicate:
     github: arrow-cr/arrow-predicate
-    branch: main
+    version: ~> 1.0.0
   arrow-stats:
     github: arrow-cr/arrow-stats
-    branch: main
+    version: ~> 1.0.0
   arrow-file:
     github: arrow-cr/arrow-file
-    branch: main
+    version: ~> 1.0.0
   arrow-select:
     github: arrow-cr/arrow-select
-    branch: main
+    version: ~> 1.0.0
   object-store:
     github: object-store-cr/object-store
-    branch: main
+    version: ~> 1.0.0
 
 homepage: https://github.com/arrow-cr/arrow-vortex
 repository: https://github.com/arrow-cr/arrow-vortex
