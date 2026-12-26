@@ -59,6 +59,6 @@ module Arrow
   # ```
   module Vortex
     # Semantic version of the `arrow-vortex` shard.
-    VERSION = "1.0.1"
+    VERSION = "1.0.2"
   end
 end

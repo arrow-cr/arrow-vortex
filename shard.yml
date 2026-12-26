@@ -1,5 +1,5 @@
 name: arrow-vortex
-version: 1.0.1
+version: 1.0.2
 authors:
   - Stephen Belanger
 
@@ -14,31 +14,31 @@ description: |
 dependencies:
   flint:
     github: paddor/flint.cr
-    branch: main
+    commit: d887b2a49ca15e64ddc189d07e0fd95cb7a2ff5b
   zstd:
     github: compress-cr/zstd
     version: ~> 1.0.0
   flatbuffers:
     github: Qard/flatbuffers.cr
-    branch: main
+    commit: 529284aa5126c09d4575b04fd1734e48a8a88596
   protobuf:
     github: Qard/protobuf.cr
-    branch: main
+    commit: ee2297459737ec2ae11a1a24452975336feef35d
   arrow-array:
     github: arrow-cr/arrow-array
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-predicate:
     github: arrow-cr/arrow-predicate
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-stats:
     github: arrow-cr/arrow-stats
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-file:
     github: arrow-cr/arrow-file
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-select:
     github: arrow-cr/arrow-select
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   object-store:
     github: object-store-cr/object-store
     version: ~> 1.0.0
