@@ -1,18 +1,15 @@
 name: arrow-vortex
-version: 1.0.0
+version: 1.0.1
 authors:
   - Stephen Belanger
 
 description: |
-  Vortex 0.76.0 (vortex.dev) wire-compatible columnar file format reader and writer
+  Vortex (vortex.dev) wire-compatible columnar file format reader and writer
   with VTXF container, FlatBuffers Postscript/Footer/DType/Layout metadata, cascading
   BtrBlocks-style encodings (Constant, FastLanes FOR+BitPacked/Delta/RLE, RunEnd,
   Dictionary, VarBinView, Primitive, Bool, List/ListView, Struct, Sequence, Sparse,
-  DateTimeParts, Zstd, FSST, ALP, ALPRD, Pco), zone-map statistics pruning, projection
+  DateTimeParts, Zstd, FSST, ALP, ALPRD, Pco, OnPair), zone-map statistics pruning, projection
   pushdown, and fast random-access slicing under `Arrow::Vortex`.
-
-scripts:
-  postinstall: make -C native
 
 dependencies:
   flint:

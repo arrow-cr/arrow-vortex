@@ -884,10 +884,9 @@ describe "Arrow::Vortex (vortex.dev) Columnar File Format" do
       empty_dec.release
 
       time_ns = Arrow::Vortex::DType.extension(Arrow::Vortex::EXT_TIME, Arrow::Vortex::DType.primitive(Arrow::Vortex::PType::I64, false), Bytes[0_u8])
-      time_ns.to_data_type.kind.should eq(Arrow::TypeKind::Duration)
-      time_ns.to_data_type.time_unit.should eq(Arrow::TimeUnit::Nanosecond)
+      time_ns.to_data_type.should eq(Arrow::DataType.time64(Arrow::TimeUnit::Nanosecond))
       time_s = Arrow::Vortex::DType.extension(Arrow::Vortex::EXT_TIME, Arrow::Vortex::DType.primitive(Arrow::Vortex::PType::I32, false), Bytes[3_u8])
-      time_s.to_data_type.kind.should eq(Arrow::TypeKind::Int32)
+      time_s.to_data_type.should eq(Arrow::DataType.time32(Arrow::TimeUnit::Second))
     end
   end
 

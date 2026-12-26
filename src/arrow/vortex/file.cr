@@ -26,7 +26,10 @@ module Arrow
     # opts.alignment_bytes # => 64
     # ```
     struct WriterOptions
-      # Target number of rows per physical chunk.
+      # The largest `#alignment_exponent`: Vortex readers refuse segments aligned to more than 64 KiB.
+      MAX_ALIGNMENT_EXPONENT = 16_u8
+
+      # Target number of rows per physical chunk. Zero or less leaves batches as they are.
       getter chunk_rows : Int32
       # Power-of-two segment byte alignment exponent (default `6_u8` = 64-byte alignment).
       getter alignment_exponent : UInt8
@@ -36,15 +39,30 @@ module Arrow
       getter? write_zone_maps : Bool
       # Optional `Fiber::ExecutionContext` enabling parallel multi-column / multi-chunk encoding.
       getter execution_context : Fiber::ExecutionContext?
+      # Returns `true` if strings are written as `vortex.onpair` wherever that is smaller than
+      # `vortex.fsst`. Vortex 0.99 and newer read such files, older versions do not.
+      getter? onpair : Bool
+      # Bytes that a column of a chunk may take before it is encoded. Chunks with a wider column
+      # are cut into smaller ones, down to single rows.
+      getter chunk_bytes : Int64
 
       # Creates a `WriterOptions` configuration.
+      #
+      # Raises `ArgumentError` if `alignment_exponent` is above `MAX_ALIGNMENT_EXPONENT` or
+      # `chunk_bytes` is not positive.
       def initialize(
         @chunk_rows : Int32 = 65_536,
         @alignment_exponent : UInt8 = 6_u8, # 2^6 = 64-byte alignment
         @strategy : CompressionStrategy = CompressionStrategy::Auto,
         @write_zone_maps : Bool = true,
         @execution_context : Fiber::ExecutionContext? = nil,
+        @onpair : Bool = false,
+        @chunk_bytes : Int64 = 128_i64 << 20,
       )
+        if @alignment_exponent > MAX_ALIGNMENT_EXPONENT
+          raise ArgumentError.new("Vortex alignment_exponent must be at most #{MAX_ALIGNMENT_EXPONENT}, got #{@alignment_exponent}")
+        end
+        raise ArgumentError.new("Vortex chunk_bytes must be positive, got #{@chunk_bytes}") if @chunk_bytes < 1
       end
 
       # Returns the segment alignment in bytes (`1 << #alignment_exponent`).
@@ -72,7 +90,6 @@ module Arrow
       getter footer : Footer
       # Decoded top-level Vortex `Struct` logical `DType`.
       getter dtype : DType
-      getter schema : Arrow::Schema
       # Root `LayoutNode` describing the physical layout tree of the file.
       getter layout : LayoutNode
       # Interned array encoding registry built from `#footer`'s `array_specs`.
@@ -86,6 +103,11 @@ module Arrow
       # Optional cached byte size of the backing file (used for bounds validation).
       getter file_size : Int64?
 
+      private MAX_FIXED_RANGES = 1 << 22
+      # Most rows one range of `#chunk_ranges` covers, unless there are too many of them.
+      MAX_RANGE_ROWS = 1_i64 << 23
+
+      @schema : Arrow::Schema?
       @zone_map_mutex = Sync::RWLock.new
       @zone_map_cache = Hash(Int32, CachedZoneMap?).new
       @custom_wrapper_indices : Array(UInt16)
@@ -99,7 +121,11 @@ module Arrow
         @layout : LayoutNode,
         @file_size : Int64? = nil,
       )
-        @schema = @dtype.to_schema
+        @schema = begin
+          @dtype.to_schema
+        rescue UnsupportedError
+          nil # The other columns stay readable; see `#schema` and `#project_schema`.
+        end
         @array_registry = EncodingRegistry.new(@footer.array_specs)
         @layout_registry = EncodingRegistry.new(@footer.layout_specs)
         @custom_wrapper_indices = [] of UInt16
@@ -108,12 +134,46 @@ module Arrow
             @custom_wrapper_indices << idx.to_u16
           end
         end
+        validate_row_counts(@layout)
         @num_rows = @layout.row_count.to_i64
-        @chunk_ranges = compute_chunk_ranges
+        @chunk_ranges = split_long_ranges(compute_chunk_ranges)
       end
 
-      # Returns `true` if `node` uses a custom transparent wrapper layout registered
-      # via `Arrow::Vortex.register_transparent_layout`.
+      # Arrow schema of every column.
+      #
+      # Raises `UnsupportedError` when a column has a logical type without an Arrow counterpart.
+      # Its siblings can still be read by projection: `#dtype` names all columns, and
+      # `#project_schema` returns the schema of a selection.
+      def schema : Arrow::Schema
+        @schema || @dtype.to_schema
+      end
+
+      # Arrow schema of the columns at `indices`, without touching the types of the others.
+      def project_schema(indices : Array(Int32)) : Arrow::Schema
+        if schema = @schema
+          return schema.project(indices)
+        end
+        width = @dtype.field_names.size
+        fields = indices.map do |i|
+          unless 0 <= i < width
+            raise Arrow::IndexOutOfBoundsError.new("Projection index #{i} out of bounds for schema width #{width}")
+          end
+          @dtype.arrow_field(i)
+        end
+        Arrow::Schema.new(fields)
+      end
+
+      # Schema for resolving column names, in which columns that have no Arrow type are `Null`.
+      protected def lookup_schema : Arrow::Schema
+        @schema || Arrow::Schema.new(Array(Arrow::Field).new(@dtype.field_names.size) do |i|
+          @dtype.arrow_field(i)
+        rescue UnsupportedError
+          Arrow::Field.new(@dtype.field_names[i], Arrow::DataType.null, nullable: true)
+        end)
+      end
+
+      # Returns `true` if `node` only wraps its first child: an indexed layout, one with several
+      # zone maps, or one registered via `Arrow::Vortex.register_transparent_layout`.
       @[AlwaysInline]
       def transparent_wrapper?(node : LayoutNode) : Bool
         !@custom_wrapper_indices.empty? && @custom_wrapper_indices.includes?(node.encoding_idx)
@@ -144,11 +204,21 @@ module Arrow
                 acc += rc
               end
             end
-            return ranges unless ranges.empty?
+            return split_long_ranges(ranges) unless ranges.empty?
           end
         end
 
-        [{0_i64, @num_rows}]
+        split_long_ranges([{0_i64, @num_rows}])
+      end
+
+      # Divides ranges of more than `MAX_RANGE_ROWS` rows: a constant column needs no more than
+      # a few bytes of file for any number of rows, which must not decide how much memory
+      # decoding one range takes.
+      private def split_long_ranges(ranges : Array({Int64, Int64})) : Array({Int64, Int64})
+        return ranges if ranges.all? { |from, to| to - from <= MAX_RANGE_ROWS }
+        # A corrupt row count must not turn into billions of ranges either.
+        step = Math.max(MAX_RANGE_ROWS, @num_rows // MAX_FIXED_RANGES + 1)
+        ranges.flat_map { |from, to| fixed_ranges(to - from, step).map { |a, b| {from + a, from + b} } }
       end
 
       # Looks up cached off-pool `CachedZoneMap`s for `col_indices`, returning
@@ -244,6 +314,43 @@ module Arrow
         lo
       end
 
+      # Rejects layouts whose children disagree with their parent about the number of rows,
+      # which would otherwise read as columns of the wrong length.
+      private def validate_row_counts(node : LayoutNode) : Nil
+        raise Error.new("Vortex row count #{node.row_count} out of range") if node.row_count > Int64::MAX.to_u64
+        expected = node.row_count
+        id = layout_id(node)
+        case id
+        when LAYOUT_CHUNKED
+          total = node.children.sum(0_u128, &.row_count)
+          raise Error.new("Vortex chunks hold #{total} rows, expected #{expected}") if total != expected
+        when LAYOUT_STRUCT
+          same_rows = node.children.all? { |c| c.row_count == expected }
+          raise Error.new("Vortex struct fields do not all hold #{expected} rows") unless same_rows
+        when LAYOUT_DICT
+          codes = node.children[1]?
+          raise Error.new("Vortex dictionary codes do not hold #{expected} rows") if codes && codes.row_count != expected
+        when LAYOUT_ZONED, LAYOUT_STATS
+          data = node.children[0]?
+          raise Error.new("Vortex layout #{id} data child does not hold #{expected} rows") if data && data.row_count != expected
+        when LAYOUT_LIST
+          # Children past the elements, offsets and validity are extensions that readers skip.
+          offsets = node.children[1]? || raise Error.new("Vortex list layout has no offsets")
+          raise Error.new("Vortex list offsets hold #{offsets.row_count} rows for #{expected} lists") if offsets.row_count != expected + 1
+          validity = node.children[2]?
+          raise Error.new("Vortex list validity does not hold #{expected} rows") if validity && validity.row_count != expected
+        when LAYOUT_VARIANT
+          raise Error.new("Vortex variant layout has #{node.children.size} children") if node.children.size < 2
+          unless node.children[0, 2].all? { |c| c.row_count == expected }
+            raise Error.new("Vortex variant columns do not hold #{expected} rows")
+          end
+        else
+          data = node.children[0]? if @custom_wrapper_indices.includes?(node.encoding_idx)
+          raise Error.new("Vortex layout #{id} data child does not hold #{expected} rows") if data && data.row_count != expected
+        end
+        node.children.each { |c| validate_row_counts(c) }
+      end
+
       private def compute_chunk_ranges : Array({Int64, Int64})
         return [] of {Int64, Int64} if @num_rows <= 0
 
@@ -283,7 +390,7 @@ module Arrow
           end
 
           (offset...root.children.size).each do |ci|
-            fl = unwrap_wrapper(root.children[ci])
+            fl = unwrap_wrapper(root.children[ci], stop_at_zones: true)
             fid = layout_id(fl)
             if fid == LAYOUT_STATS && fl.metadata.size >= 4
               zlen = IO::ByteFormat::LittleEndian.decode(UInt32, fl.metadata[0, 4]).to_i64
@@ -298,6 +405,12 @@ module Arrow
                   return fixed_ranges(@num_rows, zlen)
                 end
               end
+            elsif fid == LAYOUT_ZONED_V2
+              col_dt = @dtype.field_dtypes[ci - offset]? || DType.null
+              if found = ZoneLayoutMeta.parse_zoned_v2(fl.metadata, col_dt)
+                zlen = found[0].zone_len.to_i64
+                return fixed_ranges(@num_rows, zlen) if zlen < @num_rows
+              end
             end
           end
         end
@@ -305,15 +418,20 @@ module Arrow
         [{0_i64, @num_rows}]
       end
 
-      private def unwrap_wrapper(node : LayoutNode) : LayoutNode
+      # Unwraps transparent wrappers around the layout of a column; its zone maps, if any, are
+      # kept when `stop_at_zones` is set.
+      def unwrap_wrapper(node : LayoutNode, stop_at_zones : Bool = false) : LayoutNode
         cur = node
         while transparent_wrapper?(cur) && !cur.children.empty?
+          break if stop_at_zones && layout_id(cur) == LAYOUT_ZONED_V2
           cur = cur.children[0]
         end
         cur
       end
 
       private def fixed_ranges(total : Int64, step : Int64) : Array({Int64, Int64})
+        # A corrupt zone length must not turn into billions of ranges.
+        return [{0_i64, total}] if (total - 1) // step >= MAX_FIXED_RANGES
         ranges = [] of {Int64, Int64}
         pos = 0_i64
         while pos < total
@@ -351,10 +469,15 @@ module Arrow
       @col_chunk_mins : Array(Array(VortexScalar))
       @col_chunk_maxs : Array(Array(VortexScalar))
       @col_chunk_null_counts : Array(Array(UInt64))
+      @col_chunk_nan_counts : Array(Array(UInt64))
+      # Whether a bound of the column was too long to be kept. The others then only enclose the
+      # values too, and a missing maximum next to a minimum is unknown.
+      @col_bounded : Array(Bool)
       @chunk_row_counts : Array(Int32)
       @total_rows : Int64 = 0_i64
       @bytes_written : UInt64 = 0_u64
       @closed : Bool = false
+      @failed : Bool = false
 
       # Creates a streaming `.vortex` writer writing to `io` for `schema` with `options`,
       # immediately emitting the leading 4-byte `VTXF` magic header.
@@ -367,13 +490,15 @@ module Arrow
       # ```
       def initialize(@io : IO, @schema : Arrow::Schema, @options : WriterOptions = WriterOptions.new)
         @dtype = DType.from_schema(@schema)
-        @array_registry = EncodingRegistry.new
+        @array_registry = EncodingRegistry.new(onpair: @options.onpair?)
         @layout_registry = EncodingRegistry.new
         @segments = [] of SegmentSpec
         @col_flat_nodes = Array(Array(LayoutNode)).new(@schema.size) { [] of LayoutNode }
         @col_chunk_mins = Array(Array(VortexScalar)).new(@schema.size) { [] of VortexScalar }
         @col_chunk_maxs = Array(Array(VortexScalar)).new(@schema.size) { [] of VortexScalar }
         @col_chunk_null_counts = Array(Array(UInt64)).new(@schema.size) { [] of UInt64 }
+        @col_chunk_nan_counts = Array(Array(UInt64)).new(@schema.size) { [] of UInt64 }
+        @col_bounded = Array(Bool).new(@schema.size, false)
         @chunk_row_counts = [] of Int32
 
         # Leading 4-byte 'VTXF' magic
@@ -382,7 +507,8 @@ module Arrow
 
       # Streams batches from `stream` into a `.vortex` container written to `io`,
       # coalescing batches into `options.chunk_rows`-sized chunks, releasing each
-      # consumed batch, and returning total rows written.
+      # consumed batch, and returning total rows written. A chunk also ends before
+      # a column of it takes more than `options.chunk_bytes`.
       #
       # ```
       # stream = Arrow::ArrayBatchStream.from_retained(schema, [batch])
@@ -394,21 +520,35 @@ module Arrow
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         options : WriterOptions = WriterOptions.new,
       ) : Int64
-        writer = new(io, stream.schema, options)
         pending = [] of Arrow::RecordBatch
-        pending_rows = 0
+        pending_rows = 0_i64
+        pending_bytes = Array(Int64).new(stream.schema.size, 0_i64)
 
         begin
+          writer = new(io, stream.schema, options)
           stream.each_batch do |batch|
             if batch.row_count == 0
               batch.release
               next
             end
+            sizes = column_bytes(batch)
+            unless pending.empty? || fits?(pending_rows, pending_bytes, batch, sizes, options)
+              begin
+                flush_pending(writer, pending, pool)
+              rescue ex
+                batch.release
+                raise ex
+              end
+              pending_rows = 0_i64
+              pending_bytes.fill(0_i64)
+            end
             pending << batch
             pending_rows += batch.row_count
+            sizes.each_with_index { |size, i| pending_bytes[i] += size if i < pending_bytes.size }
             if pending_rows >= options.chunk_rows
               flush_pending(writer, pending, pool)
-              pending_rows = 0
+              pending_rows = 0_i64
+              pending_bytes.fill(0_i64)
             end
           end
 
@@ -420,6 +560,22 @@ module Arrow
           pending.each(&.release)
           stream.close
         end
+      end
+
+      # Bytes that the rows of each column of `batch` take before they are encoded.
+      private def self.column_bytes(batch : Arrow::RecordBatch) : Array(Int64)
+        batch.columns.map do |column|
+          next 0_i64 if column.empty?
+          bytes = Codec.plain_bytes(column, 0, column.length)
+          # Only the selected rows are written.
+          batch.selection ? (bytes.to_f * batch.row_count / column.length).to_i64 : bytes
+        end
+      end
+
+      # Returns whether `batch` may join the batches held back, which have `rows` rows and take
+      # `bytes`, without the chunk having to be cut again.
+      private def self.fits?(rows : Int64, bytes : Array(Int64), batch : Arrow::RecordBatch, sizes : Array(Int64), options : WriterOptions) : Bool
+        rows + batch.row_count <= Int32::MAX && bytes.each_with_index.all? { |held, i| held + (sizes[i]? || 0_i64) <= options.chunk_bytes }
       end
 
       # Writes `batches` into a `.vortex` container on `io` without taking
@@ -441,58 +597,102 @@ module Arrow
 
       # Encodes and writes `batch` to the `.vortex` stream without taking ownership of `batch`.
       # Large batches are automatically split into `options.chunk_rows`-sized chunks.
+      #
+      # If this raises after the columns of `batch` were accepted, some of its rows may already be
+      # in the file. The file cannot be completed then: later calls of this method and of
+      # `#finish` raise.
       def write_batch(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool = Arrow::MemoryPool.default) : Nil
+        check_failed
         raise Error.new("Vortex Writer already finished") if @closed
-        dense = batch.selection ? Arrow::Kernels.concat_batches([batch], @schema, pool) : batch.retain
+        check_columns(batch)
+        begin
+          write_chunks(batch, pool)
+        rescue ex : OverflowError
+          @failed = true
+          raise Error.new("A column of a Vortex chunk takes more than 2 GiB; lower WriterOptions#chunk_bytes or #chunk_rows", cause: ex)
+        rescue ex
+          @failed = true
+          raise ex
+        end
+      end
+
+      private def check_failed : Nil
+        raise Error.new("Vortex Writer failed before, the file is incomplete") if @failed
+      end
+
+      private def write_chunks(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Nil
+        dense = batch.selection ? Arrow::Kernels.concat_batches([batch], batch.schema, pool) : batch.retain
         begin
           rc = dense.row_count
           return if rc == 0
 
-          crows = @options.chunk_rows
-          if crows > 0 && rc > crows
-            {% if flag?(:execution_context) %}
-              if @options.execution_context && @schema.size >= 1
-                flat_enc = @layout_registry.intern(LAYOUT_FLAT)
-                offset = 0
-                while offset < rc
-                  # Encode up to 4 chunks concurrently to keep memory bounded while
-                  # overlapping serial FSST symbol-table training across chunks!
-                  window = [] of Arrow::RecordBatch
-                  begin
-                    4.times do
-                      break if offset >= rc
-                      take = Math.min(crows, rc - offset)
-                      window << dense.slice(offset, take)
-                      offset += take
-                    end
-                    if window.size >= 2
-                      write_multi_chunks_parallel(window, flat_enc, pool)
-                    elsif window.size == 1
-                      write_single_chunk(window[0], pool)
-                    end
-                  ensure
-                    window.each(&.release)
+          chunks = chunk_ranges(dense)
+          {% if flag?(:execution_context) %}
+            if @options.execution_context && @schema.size >= 1 && chunks.size > 1
+              flat_enc = @layout_registry.intern(LAYOUT_FLAT)
+              # Encode up to 4 chunks concurrently to keep memory bounded while
+              # overlapping serial FSST symbol-table training across chunks!
+              chunks.each_slice(4) do |ranges|
+                window = [] of Arrow::RecordBatch
+                begin
+                  ranges.each { |offset, rows| window << dense.slice(offset, rows) }
+                  if window.size >= 2
+                    write_multi_chunks_parallel(window, flat_enc, pool)
+                  else
+                    write_single_chunk(window[0], pool)
                   end
+                ensure
+                  window.each(&.release)
                 end
-                return
               end
-            {% end %}
-            offset = 0
-            while offset < rc
-              take = Math.min(crows, rc - offset)
-              chunk = dense.slice(offset, take)
-              begin
-                write_single_chunk(chunk, pool)
-              ensure
-                chunk.release
-              end
-              offset += take
+              return
             end
-          else
-            write_single_chunk(dense, pool)
+          {% end %}
+          return write_single_chunk(dense, pool) if chunks.size == 1
+          chunks.each do |offset, rows|
+            chunk = dense.slice(offset, rows)
+            begin
+              write_single_chunk(chunk, pool)
+            ensure
+              chunk.release
+            end
           end
         ensure
           dense.release
+        end
+      end
+
+      # Raises unless the columns of `batch` are what the schema declares, as the file would
+      # otherwise hold other values than the batch.
+      private def check_columns(batch : Arrow::RecordBatch) : Nil
+        if batch.column_count != @schema.size
+          raise Arrow::SchemaError.new("Vortex schema has #{@schema.size} fields, got #{batch.column_count} columns")
+        end
+        @schema.fields.each_with_index do |field, i|
+          type = batch[i].data_type
+          next if DType.same_values?(type, field.data_type)
+          raise Arrow::SchemaError.new("Column #{field.name.inspect} is #{type}, but the Vortex schema declares #{field.data_type}")
+        end
+      end
+
+      # Offset and number of rows of each chunk of `batch`.
+      private def chunk_ranges(batch : Arrow::RecordBatch) : Array({Int32, Int32})
+        ranges = [] of {Int32, Int32}
+        rows = batch.row_count
+        step = @options.chunk_rows > 0 ? @options.chunk_rows : rows
+        0.step(to: rows, by: step, exclusive: true) do |offset|
+          split_chunk(batch, offset, Math.min(step, rows - offset), ranges)
+        end
+        ranges
+      end
+
+      private def split_chunk(batch : Arrow::RecordBatch, offset : Int32, rows : Int32, ranges : Array({Int32, Int32})) : Nil
+        limit = @options.chunk_bytes
+        if rows > 1 && batch.columns.any? { |column| Codec.plain_bytes(column, offset, offset + rows) > limit }
+          split_chunk(batch, offset, rows // 2, ranges)
+          split_chunk(batch, offset + rows // 2, rows - rows // 2, ranges)
+        else
+          ranges << {offset, rows}
         end
       end
 
@@ -537,11 +737,11 @@ module Arrow
           @col_flat_nodes[ci] << LayoutNode.new(flat_enc, rc.to_u64, segments: [seg_id])
 
           if @options.write_zone_maps?
-            @col_chunk_null_counts[ci] << col.null_count.to_u64
-            if ZoneLayoutMeta.supports_min_max?(col_dt)
-              mn, mx = compute_min_max_scalars(col, col_dt)
-              @col_chunk_mins[ci] << mn
-              @col_chunk_maxs[ci] << mx
+            @col_chunk_null_counts[ci] << count_nulls(col)
+            if bounds?(col_dt)
+              mn, mx, nans = compute_min_max_scalars(col, col_dt)
+              @col_chunk_nan_counts[ci] << nans
+              add_bounds(ci, mn, mx)
             end
           end
         end
@@ -562,6 +762,7 @@ module Arrow
           min_scalars = Array(VortexScalar?).new(ncols, nil)
           max_scalars = Array(VortexScalar?).new(ncols, nil)
           null_counts = Array(UInt64).new(ncols, 0_u64)
+          nan_counts = Array(UInt64).new(ncols, 0_u64)
 
           strategy = @options.strategy
           write_zm = @options.write_zone_maps?
@@ -588,7 +789,7 @@ module Arrow
                     ci = col_order[tid]
                     col = dense[ci]
                     col_dt = field_dtypes[ci]
-                    local_reg = EncodingRegistry.new
+                    local_reg = EncodingRegistry.new(onpair: @options.onpair?)
                     local_bufs = [] of BufferEntry
                     begin
                       node = Codec.encode_node(col, col_dt, local_reg, local_bufs, strategy, depth: 0, pool: pool, execution_context: exec_ctx, allow_owned_buffers: true)
@@ -601,9 +802,10 @@ module Arrow
                     ci = col_order[tid - ncols]
                     col = dense[ci]
                     col_dt = field_dtypes[ci]
-                    null_counts[ci] = col.null_count.to_u64
-                    if ZoneLayoutMeta.supports_min_max?(col_dt)
-                      mn, mx = compute_min_max_scalars(col, col_dt)
+                    null_counts[ci] = count_nulls(col)
+                    if bounds?(col_dt)
+                      mn, mx, nans = compute_min_max_scalars(col, col_dt)
+                      nan_counts[ci] = nans
                       min_scalars[ci] = mn
                       max_scalars[ci] = mx
                     end
@@ -642,8 +844,8 @@ module Arrow
               if write_zm
                 @col_chunk_null_counts[ci] << null_counts[ci]
                 if (mn = min_scalars[ci]) && (mx = max_scalars[ci])
-                  @col_chunk_mins[ci] << mn
-                  @col_chunk_maxs[ci] << mx
+                  @col_chunk_nan_counts[ci] << nan_counts[ci]
+                  add_bounds(ci, mn, mx)
                 end
               end
             end
@@ -658,7 +860,7 @@ module Arrow
           light = [] of Int32
           ncols.times do |ci|
             k = @schema[ci].data_type.kind
-            if k.utf8_view? || k.binary_view? || k.list? || k.struct? || k.map?
+            if k.utf8_view? || k.binary_view? || k.list? || k.struct? || k.map? || k.fixed_size_list? || k.fixed_size_binary? || k.list_view? || k.union?
               heavy << ci
             else
               light << ci
@@ -685,6 +887,7 @@ module Arrow
           min_scalars = Array(VortexScalar?).new(total_slots, nil)
           max_scalars = Array(VortexScalar?).new(total_slots, nil)
           null_counts = Array(UInt64).new(total_slots, 0_u64)
+          nan_counts = Array(UInt64).new(total_slots, 0_u64)
 
           strategy = @options.strategy
           write_zm = @options.write_zone_maps?
@@ -721,7 +924,7 @@ module Arrow
                   col = chunks[chi][ci]
                   col_dt = field_dtypes[ci]
                   if !is_zm
-                    local_reg = EncodingRegistry.new
+                    local_reg = EncodingRegistry.new(onpair: @options.onpair?)
                     local_bufs = [] of BufferEntry
                     begin
                       node = Codec.encode_node(col, col_dt, local_reg, local_bufs, strategy, depth: 0, pool: pool, execution_context: exec_ctx, allow_owned_buffers: true)
@@ -731,9 +934,10 @@ module Arrow
                       raise ex
                     end
                   else
-                    null_counts[slot] = col.null_count.to_u64
-                    if ZoneLayoutMeta.supports_min_max?(col_dt)
-                      mn, mx = compute_min_max_scalars(col, col_dt)
+                    null_counts[slot] = count_nulls(col)
+                    if bounds?(col_dt)
+                      mn, mx, nans = compute_min_max_scalars(col, col_dt)
+                      nan_counts[slot] = nans
                       min_scalars[slot] = mn
                       max_scalars[slot] = mx
                     end
@@ -775,8 +979,8 @@ module Arrow
                 if write_zm
                   @col_chunk_null_counts[ci] << null_counts[slot]
                   if (mn = min_scalars[slot]) && (mx = max_scalars[slot])
-                    @col_chunk_mins[ci] << mn
-                    @col_chunk_maxs[ci] << mx
+                    @col_chunk_nan_counts[ci] << nan_counts[slot]
+                    add_bounds(ci, mn, mx)
                   end
                 end
               end
@@ -789,12 +993,42 @@ module Arrow
         end
       {% end %}
 
+      # Bounds of wide fixed-size values, such as vectors, would only take space.
+      private def bounds?(dtype : DType) : Bool
+        storage = dtype.storage_dtype
+        return false if storage.tag.fixed_size_binary? && storage.fixed_list_size > 1024
+        ZoneLayoutMeta.supports_min_max?(dtype)
+      end
+
+      # Keeps the bounds of a chunk of column `ci`, shortened if they are long: they would be
+      # repeated for each zone otherwise, and may take gigabytes.
+      private def add_bounds(ci : Int32, min : VortexScalar, max : VortexScalar) : Nil
+        if @dtype.field_dtypes[ci].storage_dtype.tag.in?(DTypeTag::Utf8, DTypeTag::Binary)
+          short_min = Bounds.lower(min)
+          short_max = Bounds.upper(max)
+        end
+        @col_bounded[ci] = true if short_min || short_max
+        @col_chunk_mins[ci] << (short_min || min)
+        @col_chunk_maxs[ci] << (short_max || max)
+      end
+
       # Finalizes the `.vortex` 0.76.0 container (DType, Layout, Footer, Postscript, EOF trailer)
-      # and returns total rows written.
+      # and returns total rows written. Raises if this or an earlier call of `#write_batch` failed,
+      # as the file would lack rows.
       def finish(pool : Arrow::MemoryPool = Arrow::MemoryPool.default) : Int64
+        check_failed
         return @total_rows if @closed
         @closed = true
+        begin
+          write_footer(pool)
+        rescue ex
+          @failed = true
+          raise ex
+        end
+        @total_rows
+      end
 
+      private def write_footer(pool : Arrow::MemoryPool) : Nil
         flat_enc = @layout_registry.intern(LAYOUT_FLAT)
         struct_enc = @layout_registry.intern(LAYOUT_STRUCT)
 
@@ -839,7 +1073,7 @@ module Arrow
                         empty_arr = Codec.build_empty_array(col_dt, pool)
                         begin
                           seg_bytes = Codec.encode_segment(empty_arr, col_dt, @array_registry, CompressionStrategy::Canonical, pool: pool)
-                          seg_id = append_segment(seg_bytes, @options.alignment_exponent)
+                          seg_id = append_segment(seg_bytes, segment_alignment(col_dt))
                           LayoutNode.new(flat_enc, 0_u64, segments: [seg_id])
                         ensure
                           empty_arr.release
@@ -852,10 +1086,20 @@ module Arrow
                       end
 
           if emit_zone_maps && zone_len > 0_u32 && !@col_chunk_null_counts[ci].empty?
-            has_mm = ZoneLayoutMeta.supports_min_max?(col_dt) && !@col_chunk_mins[ci].empty?
-            stats_dt = ZoneLayoutMeta.zoned_stats_dtype(col_dt, include_min_max: has_mm)
-            agg_ids = has_mm ? ["vortex.min", "vortex.max", "vortex.null_count"] : ["vortex.null_count"]
+            has_mm = bounds?(col_dt) && !@col_chunk_mins[ci].empty?
+            bounded = has_mm && @col_bounded[ci]
+            stats_dt = ZoneLayoutMeta.zoned_stats_dtype(col_dt, include_min_max: has_mm, bounded: bounded)
+            agg_ids = stats_dt.field_names
+            z_nans = nil
+            if has_mm && ZoneLayoutMeta.counts_nans?(col_dt)
+              z_nans = if uniform_zones
+                         @col_chunk_nan_counts[ci].map { |v| v.as(UInt64?) }
+                       else
+                         project_chunk_counts_to_zones(@chunk_row_counts, @col_chunk_nan_counts[ci], zone_len.to_i64)
+                       end
+            end
 
+            decimal = col_dt.storage_dtype.tag.decimal?
             z_mins, z_maxs, z_ncs = if uniform_zones
                                       {
                                         @col_chunk_mins[ci],
@@ -870,21 +1114,27 @@ module Arrow
                                         @col_chunk_null_counts[ci],
                                         zone_len.to_i64,
                                         has_mm,
+                                        decimal,
                                       )
                                     end
+
+            # Arrow counts rows whose selected child is null, Vortex only those that select none.
+            z_ncs = Array(UInt64?).new(z_ncs.size, nil) if col_dt.tag.union?
 
             stats_arr = build_zoned_stats_struct(
               z_mins,
               z_maxs,
               z_ncs,
+              z_nans,
               col_dt,
               stats_dt,
               has_mm,
+              bounded,
               pool,
             )
             begin
               stats_seg_bytes = Codec.encode_segment(stats_arr, stats_dt, @array_registry, CompressionStrategy::Canonical, pool: pool)
-              stats_seg_id = append_segment(stats_seg_bytes, @options.alignment_exponent)
+              stats_seg_id = append_segment(stats_seg_bytes, segment_alignment(col_dt))
               stats_node = LayoutNode.new(flat_enc, stats_arr.length.to_u64, segments: [stats_seg_id])
               zoned_enc = @layout_registry.intern(LAYOUT_ZONED)
               meta = ZoneLayoutMeta.encode_zoned(zone_len, agg_ids)
@@ -924,16 +1174,115 @@ module Arrow
         IO::ByteFormat::LittleEndian.encode(ps_fb.size.to_u16, trailer[2, 2])
         MAGIC.copy_to(trailer[4, 4])
         write_raw(trailer)
-
-        @total_rows
       end
 
-      private def compute_min_max_scalars(col : Arrow::ColumnArray, col_dt : DType) : {VortexScalar, VortexScalar}
+      # Returns the smallest and largest non-NaN value and the number of NaN rows.
+      private def compute_min_max_scalars(col : Arrow::ColumnArray, col_dt : DType) : {VortexScalar, VortexScalar, UInt64}
+        case col
+        when Arrow::RunEndEncodedArray
+          return with_expanded(col) { |plain| compute_min_max_scalars(plain, col_dt) }
+        when Arrow::DictionaryArray
+          # Bounds of these types are taken here rather than by the collector.
+          values = col.values.data_type
+          if values.decimal? || values.kind.float16? || values.kind.fixed_size_binary? || values.kind.run_end_encoded?
+            return with_expanded(col) { |plain| compute_min_max_scalars(plain, col_dt) }
+          end
+        when Arrow::ConstantArray
+          return compute_min_max_scalars(col.value, col_dt) unless col.data_type.float?
+        when Arrow::Float16Array
+          return float16_bounds(col)
+        when Arrow::FixedSizeBinaryArray
+          return fixed_binary_bounds(col)
+        end
+        if col.data_type.decimal?
+          {% begin %}
+            case col
+            {% for type in %w[Int32Array Int64Array Decimal128Array Int256Array] %}
+              when Arrow::{{type.id}} then return decimal_bounds(col)
+            {% end %}
+            end
+          {% end %}
+        end
         stats = Arrow::Stats::Collector.collect_column(col)
         {
           predicate_value_to_scalar(stats.min, col_dt),
           predicate_value_to_scalar(stats.max, col_dt),
+          stats.nan_count.to_u64,
         }
+      end
+
+      # Yields the rows of `col`, which stores its values only once, as a plain array.
+      private def with_expanded(col : Arrow::RunEndEncodedArray | Arrow::DictionaryArray, & : Arrow::ColumnArray -> T) : T forall T
+        pool = Arrow::MemoryPool.default
+        case col
+        in Arrow::RunEndEncodedArray then sel = col.value_indices(pool)
+        in Arrow::DictionaryArray
+          # Null rows drop out: they have no bounds.
+          rows = Array(UInt32).new(col.length)
+          col.length.times { |i| rows << col.key_at(i).to_u32 if col.valid?(i) }
+          sel = Arrow::SelectionVector.from_indices(rows, pool: pool)
+        end
+        begin
+          plain = Arrow::Kernels.take(col.values, sel, pool)
+        ensure
+          sel.release
+        end
+        begin
+          yield plain
+        ensure
+          plain.release
+        end
+      end
+
+      private def float16_bounds(col : Arrow::Float16Array) : {VortexScalar, VortexScalar, UInt64}
+        low = Float32::INFINITY
+        high = -Float32::INFINITY
+        nans = 0_u64
+        found = false
+        col.length.times do |i|
+          next if col.null?(i)
+          value = col.values_ptr[i].to_f32
+          if value.nan?
+            nans += 1
+            next
+          end
+          found = true
+          low = value if value < low
+          high = value if value > high
+        end
+        found ? {VortexScalar.f32(low), VortexScalar.f32(high), nans} : {VortexScalar.null, VortexScalar.null, nans}
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      # Returns the row whose value, as the block gives it, is smallest and the one whose is largest.
+      private def extreme_rows(col : Arrow::ColumnArray, & : Int32 -> T) : {Int32, Int32}? forall T
+        first = (0...col.length).find { |i| col.valid?(i) } || return nil
+        low_row = high_row = first
+        low = high = yield first
+        ((first + 1)...col.length).each do |i|
+          next if col.null?(i)
+          value = yield i
+          low, low_row = value, i if (value <=> low) < 0
+          high, high_row = value, i if (value <=> high) > 0
+        end
+        {low_row, high_row}
+      end
+
+      private def decimal_bounds(col : Arrow::ColumnArray) : {VortexScalar, VortexScalar, UInt64}
+        rows = extreme_rows(col) { |i| col.values_ptr[i] } || return {VortexScalar.null, VortexScalar.null, 0_u64}
+        low, high = rows.map { |i| VortexScalar.from_bytes(Codec.decimal_bytes(col.values_ptr[i])) }
+        {low, high, 0_u64}
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      private def fixed_binary_bounds(col : Arrow::FixedSizeBinaryArray) : {VortexScalar, VortexScalar, UInt64}
+        rows = extreme_rows(col) { |i| col.raw_bytes(i) } || return {VortexScalar.null, VortexScalar.null, 0_u64}
+        low, high = rows.map { |i| VortexScalar.bytes(col.raw_bytes(i).dup) }
+        {low, high, 0_u64}
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def predicate_value_to_scalar(v : Arrow::PredicateValue, col_dt : DType) : VortexScalar
@@ -960,9 +1309,11 @@ module Arrow
         mins : Array(VortexScalar),
         maxs : Array(VortexScalar),
         null_counts : Array(UInt64?),
+        nan_counts : Array(UInt64?)?,
         col_dt : DType,
         stats_dt : DType,
         has_mm : Bool,
+        bounded : Bool,
         pool : Arrow::MemoryPool,
       ) : Arrow::StructArray
         n = null_counts.size
@@ -970,9 +1321,11 @@ module Arrow
         begin
           if has_mm
             children << scalars_to_column(mins, col_dt, pool)
-            children << scalars_to_column(maxs, col_dt, pool)
+            max = scalars_to_column(maxs, col_dt, pool)
+            children << (bounded ? bounded_max(mins, maxs, max, stats_dt.field_dtypes[1], pool) : max)
           end
           children << Arrow::UInt64Array.from_nullable(null_counts, pool: pool)
+          children << Arrow::UInt64Array.from_nullable(nan_counts, pool: pool) if nan_counts
           Arrow::StructArray.new(
             stats_dt.field_names.dup,
             children,
@@ -986,6 +1339,26 @@ module Arrow
         end
       end
 
+      # The `vortex.bounded_max` state of zones: null if they have no values, and `unknown` where
+      # there is no bound. Takes ownership of `bound`.
+      private def bounded_max(
+        mins : Array(VortexScalar),
+        maxs : Array(VortexScalar),
+        bound : Arrow::ColumnArray,
+        dtype : DType,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::StructArray
+        children = [bound]
+        validity = nil
+        children << Arrow::BooleanArray.from_nullable(maxs.map_with_index { |max, i| (max.null? && !mins[i].null?).as(Bool?) }, pool: pool)
+        validity = Arrow::ValidityBitmap.from_bools(mins.map { |min| !min.null? }, pool: pool)
+        Arrow::StructArray.new(dtype.field_names.dup, children, mins.size, validity, dtype.to_data_type)
+      rescue ex
+        children.try(&.each(&.release))
+        validity.try(&.release)
+        raise ex
+      end
+
       private def project_chunk_stats_to_zones(
         chunk_rows : Array(Int32),
         chunk_mins : Array(VortexScalar),
@@ -993,6 +1366,7 @@ module Arrow
         chunk_ncs : Array(UInt64),
         zone_len : Int64,
         has_mm : Bool,
+        decimal : Bool,
       ) : {Array(VortexScalar), Array(VortexScalar), Array(UInt64?)}
         num_zones = ((@total_rows + zone_len - 1_i64) // zone_len).to_i32
         z_mins = Array(VortexScalar).new(has_mm ? num_zones : 0)
@@ -1021,6 +1395,7 @@ module Arrow
 
           mn = VortexScalar.null
           mx = VortexScalar.null
+          unbounded = false
           all_zero_nulls = true
           all_full_nulls = true
           exact_nc : UInt64? = 0_u64
@@ -1035,11 +1410,12 @@ module Arrow
             if has_mm
               cmn = chunk_mins[ci]
               cmx = chunk_maxs[ci]
+              unbounded = true if cmx.null? && !cmn.null?
               unless cmn.null?
-                mn = mn.null? ? cmn : (compare_scalars(cmn, mn) < 0 ? cmn : mn)
+                mn = mn.null? ? cmn : (compare_scalars(cmn, mn, decimal) < 0 ? cmn : mn)
               end
               unless cmx.null?
-                mx = mx.null? ? cmx : (compare_scalars(cmx, mx) > 0 ? cmx : mx)
+                mx = mx.null? ? cmx : (compare_scalars(cmx, mx, decimal) > 0 ? cmx : mx)
               end
             end
 
@@ -1066,7 +1442,7 @@ module Arrow
 
           if has_mm
             z_mins << mn
-            z_maxs << mx
+            z_maxs << (unbounded ? VortexScalar.null : mx)
           end
 
           if all_zero_nulls
@@ -1081,7 +1457,25 @@ module Arrow
         {z_mins, z_maxs, z_ncs}
       end
 
-      private def compare_scalars(a : VortexScalar, b : VortexScalar) : Int32
+      # Per-zone sums of per-chunk row counts; `nil` where a counted chunk straddles zones.
+      private def project_chunk_counts_to_zones(chunk_rows : Array(Int32), counts : Array(UInt64), zone_len : Int64) : Array(UInt64?)
+        zones = Array(UInt64?).new(((@total_rows + zone_len - 1_i64) // zone_len).to_i32, 0_u64)
+        start = 0_i64
+        chunk_rows.each_with_index do |rows, ci|
+          if rows > 0 && counts[ci] != 0_u64
+            first = (start // zone_len).to_i32
+            last = ((start + rows - 1) // zone_len).to_i32
+            (first..last).each do |zi|
+              zones[zi] = first == last ? zones[zi].try(&.+(counts[ci])) : nil
+            end
+          end
+          start += rows
+        end
+        zones
+      end
+
+      private def compare_scalars(a : VortexScalar, b : VortexScalar, decimal : Bool) : Int32
+        return Codec.decimal_from(a.bytes_val) <=> Codec.decimal_from(b.bytes_val) if decimal
         case a.kind
         when .int64?   then a.i64_val <=> b.i64_val
         when .u_int64? then a.u64_val <=> b.u64_val
@@ -1108,14 +1502,21 @@ module Arrow
         case dt.kind
         when .int8?  then build_prim_from_scalars(scalars, Int8, dt, pool) { |s| s.as_i64.to_i8 }
         when .int16? then build_prim_from_scalars(scalars, Int16, dt, pool) { |s| s.as_i64.to_i16 }
-        when .int32?, .date32?
+        when .int32?, .date32?, .time32?
           build_prim_from_scalars(scalars, Int32, dt, pool) { |s| s.as_i64.to_i32 }
-        when .int64?, .timestamp?, .duration?
+        when .int64?, .timestamp?, .duration?, .date64?, .time64?
           build_prim_from_scalars(scalars, Int64, dt, pool) { |s| s.as_i64 }
-        when .uint8?   then build_prim_from_scalars(scalars, UInt8, dt, pool) { |s| s.as_u64.to_u8 }
-        when .uint16?  then build_prim_from_scalars(scalars, UInt16, dt, pool) { |s| s.as_u64.to_u16 }
-        when .uint32?  then build_prim_from_scalars(scalars, UInt32, dt, pool) { |s| s.as_u64.to_u32 }
-        when .uint64?  then build_prim_from_scalars(scalars, UInt64, dt, pool) { |s| s.as_u64 }
+        when .uint8?      then build_prim_from_scalars(scalars, UInt8, dt, pool) { |s| s.as_u64.to_u8 }
+        when .uint16?     then build_prim_from_scalars(scalars, UInt16, dt, pool) { |s| s.as_u64.to_u16 }
+        when .uint32?     then build_prim_from_scalars(scalars, UInt32, dt, pool) { |s| s.as_u64.to_u32 }
+        when .uint64?     then build_prim_from_scalars(scalars, UInt64, dt, pool) { |s| s.as_u64 }
+        when .decimal256? then build_prim_from_scalars(scalars, Arrow::Int256, dt, pool) { |s| Codec.decimal_from(s.bytes_val) }
+        when .decimal128?
+          values = scalars.map { |s| s.null? ? nil : Codec.decimal_from(s.bytes_val).to_i128 }
+          Arrow::Decimal128Array.from_nullable(values, dt.decimal_precision, dt.decimal_scale, pool: pool)
+        when .fixed_size_binary?
+          Arrow::FixedSizeBinaryArray.from_nullable(scalars.map { |s| s.null? ? nil : s.as_bytes }, dt.fixed_byte_width, pool: pool)
+        when .float16? then build_prim_from_scalars(scalars, Arrow::Float16, dt, pool) { |s| Arrow::Float16.new(s.as_f32) }
         when .float32? then build_prim_from_scalars(scalars, Float32, dt, pool) { |s| s.as_f32 }
         when .float64? then build_prim_from_scalars(scalars, Float64, dt, pool) { |s| s.as_f64 }
         when .boolean?
@@ -1164,20 +1565,32 @@ module Arrow
         &block : VortexScalar -> T
       ) : Arrow::PrimitiveArray(T) forall T
         n = scalars.size
-        buf = Arrow::AlignedBuffer.allocate(n * sizeof(T), pool: pool, zero: true)
-        ptr = buf.as_ptr(T)
-        valid_bits = Array(Bool).new(n, true)
-        any_null = false
-        scalars.each_with_index do |s, i|
-          if s.null?
-            valid_bits[i] = false
-            any_null = true
-          else
-            ptr[i] = yield s
+        Arrow::Handles.collect do |handles|
+          buf = handles.add(Arrow::AlignedBuffer.allocate(n.to_i64 * sizeof(T), pool: pool, zero: true))
+          ptr = buf.as_ptr(T)
+          valid_bits = Array(Bool).new(n, true)
+          scalars.each_with_index do |s, i|
+            if s.null?
+              valid_bits[i] = false
+            else
+              ptr[i] = yield s
+            end
           end
+          val = valid_bits.all? ? nil : handles.add(Arrow::ValidityBitmap.from_bools(valid_bits, pool: pool))
+          Arrow::PrimitiveArray(T).new(buf, n, val, dt)
         end
-        val = any_null ? Arrow::ValidityBitmap.from_bools(valid_bits, pool: pool) : nil
-        Arrow::PrimitiveArray(T).new(buf, n, val, dt)
+      end
+
+      # Null rows of `col`, including those of a dictionary whose key selects a null value.
+      private def count_nulls(col : Arrow::ColumnArray) : UInt64
+        return col.null_count.to_u64 unless col.is_a?(Arrow::DictionaryArray) && col.values.null_count > 0
+        (0...col.length).count { |i| col.null?(i) || col.values.null?(col.key_at(i)) }.to_u64
+      end
+
+      # Alignment of a segment holding values of `dtype`, whose buffers have to be aligned in the
+      # file as well.
+      private def segment_alignment(dtype : DType) : UInt8
+        Math.max(@options.alignment_exponent, Codec.buffer_alignment(dtype))
       end
 
       private def append_segment(data : Bytes, align_exp : UInt8) : UInt32
@@ -1194,6 +1607,8 @@ module Arrow
       # Streams an encoded `ArrayNode` + `BufferEntry`s straight to `@io` without
       # allocating or copying an intermediate segment `Bytes` buffer.
       private def append_segment_node(root : ArrayNode, buffers : Array(BufferEntry), align_exp : UInt8) : UInt32
+        # Buffers are only aligned in the file if their segment is aligned at least as much.
+        buffers.each { |buffer| align_exp = Math.max(align_exp, buffer.alignment_exponent) }
         align = 1_u64 << align_exp.to_i32
         pad = ((align - (@bytes_written % align)) % align).to_i32
         write_zero_pad(pad) if pad > 0
@@ -1278,7 +1693,8 @@ module Arrow
     module Reader
       extend self
 
-      # Maximum physical byte size permitted for a single `.vortex` segment (256 MiB).
+      # Maximum physical byte size permitted for a single `.vortex` segment (256 MiB) if the
+      # size of the file is unknown. Otherwise that bounds it.
       MAX_SEGMENT_BYTES = 256 * 1024 * 1024
       # Maximum decompressed byte size permitted for a single `.vortex` segment (512 MiB).
       MAX_DECOMPRESSED_SEGMENT_BYTES = 512 * 1024 * 1024
@@ -1288,7 +1704,7 @@ module Arrow
           Arrow::File::IOUtils.io_size(io)
         elsif io.is_a?(::ObjectStore::LocalObjectStore::MmapReadIO)
           io.size
-        elsif io.is_a?(::ObjectStore::RangeReadIO)
+        elsif io.is_a?(::ObjectStore::RangeReadIO) || io.is_a?(RangeBlocks)
           io.size
         else
           nil
@@ -1298,11 +1714,21 @@ module Arrow
       # Opens a read IO for `(store, path)` using `LocalObjectStore#with_mapped_slice`
       # when `store` is an mmap-enabled `LocalObjectStore` (zero `File.open`/`pread`
       # syscalls and zero segment buffer copies), falling back to `store.open_read`.
-      def with_store_io(store : ::ObjectStore, path : String, &)
+      #
+      # An `HttpObjectStore` sends a `HEAD` request for the size of the object unless `size`
+      # tells it.
+      def with_store_io(store : ::ObjectStore, path : String, size : Int64? = nil, &)
         if store.is_a?(::ObjectStore::LocalObjectStore) && store.use_mmap?
           store.with_mapped_slice(path) do |mapped|
             io = IO::Memory.new(mapped, writable: false)
             yield io
+          end
+        elsif size && store.is_a?(::ObjectStore::HttpObjectStore)
+          remote = ::ObjectStore::RangeReadIO.new(store, path, size: size)
+          begin
+            yield remote
+          ensure
+            remote.close
           end
         else
           store.open_read(path) { |io| yield io }
@@ -1310,10 +1736,12 @@ module Arrow
       end
 
       private def validate_segment_bounds(io : IO, spec : SegmentSpec, cached_file_size : Int64? = nil) : Int32
-        if spec.length.to_i64 > MAX_SEGMENT_BYTES.to_i64
-          raise Error.new("Vortex segment length #{spec.length} exceeds limit #{MAX_SEGMENT_BYTES}")
+        fsize = cached_file_size || known_io_size(io)
+        limit = fsize ? Int32::MAX : MAX_SEGMENT_BYTES
+        if spec.length > limit
+          raise Error.new("Vortex segment length #{spec.length} exceeds limit #{limit}")
         end
-        if fsize = (cached_file_size || known_io_size(io))
+        if fsize
           off = spec.offset.to_i64
           len = spec.length.to_i64
           if off < 0_i64 || off > fsize || len > fsize - off
@@ -1397,6 +1825,8 @@ module Arrow
           @mutex.write do
             return @shared_io if @shared_io_checked
             @shared_io_checked = true
+            # Its IO cannot be shared, but opening it takes a request.
+            return nil if @store.is_a?(::ObjectStore::HttpObjectStore)
             io = @store.open_read_io(@path)
             if Reader.thread_safe_io?(io)
               @shared_io = io
@@ -1417,6 +1847,11 @@ module Arrow
             end
             nil
           end
+        end
+
+        # Returns `true` if segment `seg_id` is currently cached.
+        def cached?(seg_id : UInt32) : Bool
+          @mutex.read { @segments.has_key?(seg_id) }
         end
 
         # Stores `buf` (transferring ownership to the cache if not already present)
@@ -1477,6 +1912,8 @@ module Arrow
       # Reads the Vortex EOF trailer, `Postscript`, `DType`, `LayoutNode`, and
       # `Footer` from `io` without reading column data segments.
       def read_metadata(io : IO) : FileMetadata
+        remote = io.is_a?(::ObjectStore::RangeReadIO)
+        io = with_tail(io)
         # Read 8-byte EOF trailer first (single tail read on RangeReadIO / S3):
         # [u16 version][u16 postscript_len]['VTXF']
         trailer, _tail_off, fsize = Arrow::File::IOUtils.read_tail(io, EOF_SIZE)
@@ -1484,12 +1921,13 @@ module Arrow
         raise Error.new("Invalid Vortex trailing magic (expected VTXF)") unless trailer[4, 4] == MAGIC
 
         # Verify leading magic only on cheap local/in-memory IOs (avoid extra S3 range GET at offset 0).
-        unless io.is_a?(::ObjectStore::RangeReadIO)
+        unless remote
           lead_magic = Arrow::File::IOUtils.read_range(io, 0_i64, 4)
           raise Error.new("Invalid Vortex leading magic (expected VTXF)") unless lead_magic == MAGIC
         end
 
         version = IO::ByteFormat::LittleEndian.decode(UInt16, trailer[0, 2])
+        raise UnsupportedError.new("Unsupported Vortex file version #{version}") if version != FORMAT_VERSION
         ps_len = IO::ByteFormat::LittleEndian.decode(UInt16, trailer[2, 2]).to_i32
         if (EOF_SIZE + ps_len).to_i64 > fsize
           raise Error.new("Vortex postscript length #{ps_len} exceeds file size #{fsize}")
@@ -1504,6 +1942,8 @@ module Arrow
         footer = Footer.from_flatbuffer(read_segment_spec(io, ps.footer))
 
         FileMetadata.new(version, ps, footer, dtype, layout, file_size: fsize)
+      rescue ex
+        raise Vortex.corrupt(ex)
       end
 
       # Opens a streaming seekable IO (such as `RangeReadIO` on S3/HTTP, or a zero-copy
@@ -1526,13 +1966,14 @@ module Arrow
         execution_context : Fiber::ExecutionContext? = nil,
         scan_ctx : ScanIOContext? = nil,
       ) : Arrow::RecordBatch
-        out_schema = metadata.schema.project(col_indices)
+        out_schema = metadata.project_schema(col_indices)
         clamped_start = Math.max(start_row, 0_i64)
         clamped_end = Math.min(end_row, metadata.num_rows)
         if clamped_end <= clamped_start
           return Arrow::RecordBatch.empty(out_schema, pool)
         end
 
+        io = prefetch(io, metadata, clamped_start, clamped_end, col_indices, dict_cache, scan_ctx)
         root = metadata.unwrap_transparent(metadata.layout)
         read_root_node_range(
           io,
@@ -1548,6 +1989,8 @@ module Arrow
           execution_context: execution_context,
           scan_ctx: scan_ctx,
         )
+      rescue ex
+        raise Vortex.corrupt(ex)
       end
 
       # Decodes only the requested `col_indices` from chunk `chunk_idx`.
@@ -1575,12 +2018,43 @@ module Arrow
         projection : Array(Int32)? = nil,
         preserve_dictionary : Bool = false,
       ) : Arrow::RecordBatch
-        col_indices = projection || (0...metadata.schema.size).to_a
-        out_schema = metadata.schema.project(col_indices)
+        col_indices = projection || (0...metadata.dtype.field_names.size).to_a
+        out_schema = metadata.project_schema(col_indices)
         if row_count <= 0 || start_row >= metadata.num_rows
           return Arrow::RecordBatch.empty(out_schema, pool)
         end
-        read_range(io, metadata, start_row, start_row + row_count, col_indices, pool, preserve_dictionary: preserve_dictionary)
+        end_row = start_row > 0 && row_count > metadata.num_rows - start_row ? metadata.num_rows : start_row + row_count
+        read_range(io, metadata, start_row, end_row, col_indices, pool, preserve_dictionary: preserve_dictionary)
+      end
+
+      # Takes the rows in the order of the file, so that each chunk is read and decoded once, and
+      # puts them in the requested one.
+      private def take_unsorted_rows(
+        io : IO,
+        metadata : FileMetadata,
+        row_indices : Array(Int64),
+        pool : Arrow::MemoryPool,
+        col_indices : Array(Int32),
+        out_schema : Arrow::Schema,
+        preserve_dictionary : Bool,
+      ) : Arrow::RecordBatch
+        order = Array(Int32).new(row_indices.size, &.itself).sort_by! { |i| row_indices.unsafe_fetch(i) }
+        places = Array(UInt32).new(order.size, 0_u32)
+        order.each_with_index { |i, at| places[i] = at.to_u32 }
+        ordered = take_rows(io, metadata, order.map { |i| row_indices[i] }, pool, projection: col_indices, preserve_dictionary: preserve_dictionary)
+        begin
+          Arrow::Handles.collect do |handles|
+            sel = Arrow::SelectionVector.from_indices(places, pool: pool)
+            columns = begin
+              ordered.columns.map { |column| handles.add(Arrow::Kernels.take(column, sel, pool)).as(Arrow::ColumnArray) }
+            ensure
+              sel.release
+            end
+            Arrow::RecordBatch.new(schema_for_columns(out_schema, columns), columns, places.size)
+          end
+        ensure
+          ordered.release
+        end
       end
 
       # Fast random-access point lookup by arbitrary logical row indices.
@@ -1604,9 +2078,12 @@ module Arrow
         projection : Array(Int32)? = nil,
         preserve_dictionary : Bool = false,
       ) : Arrow::RecordBatch
-        col_indices = projection || (0...metadata.schema.size).to_a
-        out_schema = metadata.schema.project(col_indices)
+        col_indices = projection || (0...metadata.dtype.field_names.size).to_a
+        out_schema = metadata.project_schema(col_indices)
         return Arrow::RecordBatch.empty(out_schema, pool) if row_indices.empty?
+        unless row_indices.each_cons_pair.all? { |row, following| row <= following }
+          return take_unsorted_rows(io, metadata, row_indices, pool, col_indices, out_schema, preserve_dictionary)
+        end
 
         # Validate bounds once and fast-path root StructLayout with direct column-level sparse pushdown
         root = metadata.unwrap_transparent(metadata.layout)
@@ -1619,6 +2096,8 @@ module Arrow
             u32_indices << r.to_u32
           end
 
+          io = prefetch(io, metadata, 0_i64, metadata.num_rows, col_indices, rows: row_indices)
+          reject_null_rows(io, metadata, root, 0_i64, metadata.num_rows, pool)
           sel = Arrow::SelectionVector.from_indices(u32_indices, pool: pool)
           cols = Array(Arrow::ColumnArray?).new(col_indices.size, nil)
           begin
@@ -1712,9 +2191,9 @@ module Arrow
               i += 1
             end
 
-            chunk_batch = read_range(io, metadata, c_start, c_end, col_indices, pool, dict_cache, preserve_dictionary: preserve_dictionary)
             sel = Arrow::SelectionVector.from_indices(local_idxs, pool: pool)
             begin
+              chunk_batch = read_range(io, metadata, c_start, c_end, col_indices, pool, dict_cache, preserve_dictionary: preserve_dictionary)
               taken_cols = Array(Arrow::ColumnArray).new(col_indices.size)
               begin
                 chunk_batch.column_count.times do |k|
@@ -1727,7 +2206,7 @@ module Arrow
               end
             ensure
               sel.release
-              chunk_batch.release
+              chunk_batch.try(&.release)
             end
           end
 
@@ -1739,6 +2218,8 @@ module Arrow
         ensure
           dict_cache.each_value(&.release)
         end
+      rescue ex
+        raise Vortex.corrupt(ex)
       end
 
       # Returns immutable cached `CachedZoneMap`s for `col_indices`, loading from disk
@@ -1754,7 +2235,7 @@ module Arrow
         return found if missing.empty?
 
         fresh = {} of Int32 => CachedZoneMap
-        raw_maps = with_store_io(store, path) do |io|
+        raw_maps = with_store_io(store, path, metadata.file_size) do |io|
           load_zone_maps(io, metadata, missing, pool)
         end
         begin
@@ -1834,31 +2315,34 @@ module Arrow
         pool : Arrow::MemoryPool,
       ) : Hash(Int32, ColumnZoneMap)
         result = {} of Int32 => ColumnZoneMap
+        io = prefetch_zone_maps(io, metadata, col_indices)
         begin
           col_indices.each do |ci|
             fl = metadata.root_struct_field_layout?(ci)
             next unless fl
 
-            # Unwrap any registered transparent wrapper layouts around the column
-            while metadata.transparent_wrapper?(fl) && !fl.children.empty?
-              fl = fl.children[0]
-            end
-
+            fl = metadata.unwrap_wrapper(fl, stop_at_zones: true)
             fid = metadata.layout_id(fl)
-            next unless (fid == LAYOUT_STATS || fid == LAYOUT_ZONED) && fl.children.size >= 2
+            next unless fl.children.size >= 2
 
             col_dt = metadata.dtype.field_dtypes[ci]
-            zmeta = if fid == LAYOUT_STATS
-                      ZoneLayoutMeta.parse_legacy_stats(fl.metadata, col_dt)
-                    else
-                      ZoneLayoutMeta.parse_zoned(fl.metadata, col_dt)
+            next unless col_dt.arrow_type?
+            stats_child = 1
+            zmeta = case fid
+                    when LAYOUT_STATS then ZoneLayoutMeta.parse_legacy_stats(fl.metadata, col_dt)
+                    when LAYOUT_ZONED then ZoneLayoutMeta.parse_zoned(fl.metadata, col_dt)
+                    when LAYOUT_ZONED_V2
+                      ZoneLayoutMeta.parse_zoned_v2(fl.metadata, col_dt).try do |meta, child|
+                        stats_child = child
+                        meta
+                      end
                     end
             next unless zmeta
             next if zmeta.zone_len == 0 && fid != LAYOUT_STATS
             stats_dt = zmeta.stats_dtype
             next unless stats_dt && !stats_dt.field_names.empty?
 
-            stats_node = fl.children[1]
+            stats_node = fl.children[stats_child]? || next
             next if stats_node.row_count == 0
 
             raw_stats = read_layout_range(io, metadata, stats_node, stats_dt, 0_i64, stats_node.row_count.to_i64, pool, nil)
@@ -1890,11 +2374,12 @@ module Arrow
             min_col, min_trunc = extract_stat_bound(raw_stats, stats_dt, zmeta.min_field, zmeta.min_trunc_field)
             max_col, max_trunc = extract_stat_bound(raw_stats, stats_dt, zmeta.max_field, zmeta.max_trunc_field)
             nc_col : Arrow::ColumnArray? = nil
-            if ncf = zmeta.null_count_field
+            if (ncf = zmeta.null_count_field) && !metadata.dtype.field_dtypes[ci].tag.union?
               if nidx = stats_dt.field_names.index(ncf)
                 nc_col = raw_stats.children[nidx]
               end
             end
+            nan_col = zmeta.nan_count_field.try { |nf| stats_dt.field_names.index(nf) }.try { |ni| raw_stats.children[ni] }
             result[ci] = ColumnZoneMap.new(
               zmeta.zone_len.to_i64,
               raw_stats,
@@ -1905,6 +2390,7 @@ module Arrow
               zone_ranges: zone_ranges,
               null_count_col: nc_col,
               total_rows: metadata.num_rows,
+              nan_count_col: nan_col,
             )
           end
           result
@@ -1912,6 +2398,8 @@ module Arrow
           result.each_value(&.release)
           raise ex
         end
+      rescue ex
+        raise Vortex.corrupt(ex)
       end
 
       # Reads, bounds-checks, and decompresses the physical segment described by `spec` from `io`.
@@ -1924,6 +2412,9 @@ module Arrow
         return Bytes.empty if seg_len == 0
         if io.is_a?(::ObjectStore::LocalObjectStore::MmapReadIO)
           return io.slice_at(spec.offset.to_i64, seg_len)
+        end
+        if io.is_a?(RangeBlocks) && (fetched = io.slice_at?(spec.offset.to_i64, seg_len))
+          return fetched
         end
         Arrow::File::IOUtils.read_range(io, spec.offset.to_i64, seg_len)
       end
@@ -1961,6 +2452,13 @@ module Arrow
                           seg_bytes
                         end
           return yield decoded_seg
+        end
+
+        # Fetched segments are decoded in place, unless other partitions want them too.
+        if io.is_a?(RangeBlocks) && !(scan_ctx && cache_seg_id) && (fetched = io.slice_at?(spec.offset.to_i64, seg_len))
+          if fetched.to_unsafe.address % 16 == 0 || spec.compression != 0_u8
+            return yield validate_and_decode_segment(fetched, spec, metadata.footer.compression_specs)
+          end
         end
 
         # Per-scan shared segment cache for uncompressed segments sliced across
@@ -2026,6 +2524,8 @@ module Arrow
         ensure
           seg_buf.release
         end
+      ensure
+        Arrow.keep_alive(io)
       end
 
       # Enforces `SegmentSpec` encryption and compression flags explicitly so
@@ -2172,6 +2672,8 @@ module Arrow
         else
           nil
         end
+      rescue ex
+        raise Vortex.corrupt(ex)
       end
 
       # Evaluates a fused FSST `col LIKE '%needle%'` substring predicate directly on
@@ -2266,6 +2768,8 @@ module Arrow
         else
           nil
         end
+      rescue ex
+        raise Vortex.corrupt(ex)
       end
 
       # Reads ONLY the ascending local `row_indices` (relative to `[start_row, end_row)`)
@@ -2423,7 +2927,7 @@ module Arrow
                 end
                 c_hint = lo
               end
-              break if c_hint >= nchildren
+              raise Arrow::IndexOutOfBoundsError.new("Row #{abs_row} out of bounds for #{acc} rows") if c_hint >= nchildren || abs_row >= child_ends[c_hint]
               cs = child_starts[c_hint]
               ce = child_ends[c_hint]
               local_idxs = [] of UInt32
@@ -2489,27 +2993,28 @@ module Arrow
                    decoded
                  end
 
-          taken_codes = read_layout_range_rows(
-            io,
-            metadata,
-            codes_node,
-            codes_dt,
-            clamped_start,
-            clamped_end,
-            row_indices,
-            sel,
-            pool,
-            dict_cache,
-            scan_ctx: scan_ctx,
-          )
+          taken_codes : Arrow::ColumnArray? = nil
           begin
+            taken_codes = read_layout_range_rows(
+              io,
+              metadata,
+              codes_node,
+              codes_dt,
+              clamped_start,
+              clamped_end,
+              row_indices,
+              sel,
+              pool,
+              dict_cache,
+              scan_ctx: scan_ctx,
+            )
             if preserve_dictionary && vals.is_a?(Arrow::Utf8ViewArray)
               Codec.build_dictionary_array(taken_codes, vals, row_indices.size, pool)
             else
-              Codec.gather_dict(taken_codes, vals, dtype.to_data_type, row_indices.size, pool)
+              Codec.gather_dict(taken_codes, vals, dtype, row_indices.size, pool)
             end
           ensure
-            taken_codes.release
+            taken_codes.try(&.release)
             vals.release if owned_vals
           end
         when LAYOUT_FLAT
@@ -2558,6 +3063,8 @@ module Arrow
             full.release
           end
         end
+      rescue ex
+        raise Vortex.corrupt(ex)
       end
 
       # Recursively evaluates any Vortex 0.76.0 `LayoutNode` for row range `[start_row, end_row)`.
@@ -2741,19 +3248,115 @@ module Arrow
                    decoded
                  end
 
-          codes = read_layout_range(io, metadata, codes_node, codes_dt, clamped_start, clamped_end, pool, dict_cache, scan_ctx: scan_ctx)
+          codes : Arrow::ColumnArray? = nil
           begin
+            codes = read_layout_range(io, metadata, codes_node, codes_dt, clamped_start, clamped_end, pool, dict_cache, scan_ctx: scan_ctx)
             if preserve_dictionary && vals.is_a?(Arrow::Utf8ViewArray)
               Codec.build_dictionary_array(codes, vals, (clamped_end - clamped_start).to_i32, pool)
             else
-              Codec.gather_dict(codes, vals, dtype.to_data_type, (clamped_end - clamped_start).to_i32, pool)
+              Codec.gather_dict(codes, vals, dtype, (clamped_end - clamped_start).to_i32, pool)
             end
           ensure
-            codes.release
+            codes.try(&.release)
             vals.release if owned_vals
           end
+        when LAYOUT_LIST
+          read_list_layout(io, metadata, node, dtype, clamped_start, clamped_end, pool, scan_ctx)
+        when LAYOUT_VARIANT
+          read_variant_layout(io, metadata, node, dtype, clamped_start, clamped_end, pool, scan_ctx)
         else
           raise UnsupportedError.new("Unsupported Vortex layout encoding: #{id}")
+        end
+      rescue ex
+        raise Vortex.corrupt(ex)
+      end
+
+      # Reads the lists `[start_row, end_row)` and only the elements they use.
+      private def read_list_layout(
+        io : IO,
+        metadata : FileMetadata,
+        node : LayoutNode,
+        dtype : DType,
+        start_row : Int64,
+        end_row : Int64,
+        pool : Arrow::MemoryPool,
+        scan_ctx : ScanIOContext?,
+      ) : Arrow::ColumnArray
+        raise Error.new("Vortex list layout applied to #{dtype.tag}") unless dtype.tag.list?
+        ptype = ListLayoutMeta.parse(node.metadata)
+        len = (end_row - start_row).to_i32
+        validity_node = node.children[2]? || raise Error.new("Vortex list layout has no validity") if dtype.nullable?
+
+        offsets : Arrow::AlignedBuffer? = nil
+        elements : Arrow::ColumnArray? = nil
+        validity : Arrow::ValidityBitmap? = nil
+        begin
+          raw = read_layout_range(io, metadata, node.children[1], DType.primitive(ptype, false), start_row, end_row + 1, pool, nil, scan_ctx: scan_ctx)
+          begin
+            first, last, offsets = Codec.rebase_offsets(raw, len, node.children[0].row_count.to_i64, pool)
+          ensure
+            raw.release
+          end
+          element_dtype = dtype.element_dtype.not_nil!
+          elements = read_layout_range(io, metadata, node.children[0], element_dtype, first, last, pool, nil, scan_ctx: scan_ctx)
+          if validity_node
+            valid = read_layout_range(io, metadata, validity_node, DType.bool(false), start_row, end_row, pool, nil, scan_ctx: scan_ctx)
+            begin
+              validity = valid.as(Arrow::BooleanArray).values.retain
+            ensure
+              valid.release
+            end
+          end
+          Arrow::ListArray.new(offsets, elements, len, validity, 0, dtype.to_data_type)
+        rescue ex
+          offsets.try(&.release)
+          elements.try(&.release)
+          validity.try(&.release)
+          raise ex
+        end
+      end
+
+      # Reads variants whose typed parts are stored in a column of their own.
+      private def read_variant_layout(
+        io : IO,
+        metadata : FileMetadata,
+        node : LayoutNode,
+        dtype : DType,
+        start_row : Int64,
+        end_row : Int64,
+        pool : Arrow::MemoryPool,
+        scan_ctx : ScanIOContext?,
+      ) : Arrow::ColumnArray
+        raise Error.new("Vortex variant layout applied to #{dtype.tag}") unless dtype.tag.variant?
+        segment = node.segments[0]? || raise Error.new("Vortex variant layout has no dtype segment")
+        typed_dtype = DType.from_flatbuffer(read_segment_spec(io, metadata.segment_spec(segment), metadata.footer.compression_specs))
+        core = read_layout_range(io, metadata, node.children[0], dtype, start_row, end_row, pool, nil, scan_ctx: scan_ctx)
+        begin
+          typed = read_layout_range(io, metadata, node.children[1], typed_dtype, start_row, end_row, pool, nil, scan_ctx: scan_ctx)
+          begin
+            Codec.merge_variants(core, dtype, typed, typed_dtype, pool)
+          ensure
+            typed.release
+          end
+        ensure
+          core.release
+        end
+      end
+
+      private def raise_null_rows : NoReturn
+        raise UnsupportedError.new("Vortex file has null rows in its root struct, which a RecordBatch cannot represent")
+      end
+
+      # A `RecordBatch` has no row validity: null root rows must not surface as values.
+      private def reject_null_rows(io : IO, metadata : FileMetadata, root : LayoutNode, start_row : Int64, end_row : Int64, pool : Arrow::MemoryPool) : Nil
+        return unless metadata.dtype.nullable?
+        node = root.children[0]? || raise Error.new("Vortex StructLayout missing validity child")
+        validity = read_layout_range(io, metadata, node, DType.bool(false), start_row, end_row, pool, nil)
+        begin
+          bools = validity.as?(Arrow::BooleanArray) || raise Error.new("Vortex StructLayout validity is not boolean")
+          raise_null_rows if (0...bools.length).any? { |i| bools.null?(i) || !bools.raw_value(i) }
+        ensure
+          validity.release
         end
       end
 
@@ -2774,6 +3377,7 @@ module Arrow
         root_id = metadata.layout_id(root)
         case root_id
         when LAYOUT_STRUCT
+          reject_null_rows(io, metadata, root, start_row, end_row, pool)
           offset = metadata.dtype.nullable? ? 1 : 0
           row_len = end_row - start_row
           {% if flag?(:execution_context) %}
@@ -2861,9 +3465,13 @@ module Arrow
           arr = read_layout_range(io, metadata, root, metadata.dtype, start_row, end_row, pool, dict_cache, preserve_dictionary: preserve_dictionary, scan_ctx: scan_ctx)
           begin
             sa = arr.as(Arrow::StructArray)
+            raise_null_rows if sa.null_count > 0
             cols = col_indices.map { |ci| sa.children[ci].retain }
             actual_schema = preserve_dictionary ? schema_for_columns(out_schema, cols) : out_schema
             Arrow::RecordBatch.new(actual_schema, cols, sa.length, nil)
+          rescue ex
+            cols.try(&.each(&.release))
+            raise ex
           ensure
             arr.release
           end
@@ -2881,15 +3489,8 @@ module Arrow
         return {nil, nil} unless idx
         col = stats_struct.children[idx]
 
-        # Handle `vortex.bounded_min` / `vortex.bounded_max` nested `{value, is_truncated}` struct
-        if col.is_a?(Arrow::StructArray)
-          sub_dt = stats_dt.field_dtypes[idx]
-          if sub_dt.tag.struct? && sub_dt.field_names.size >= 2
-            val_idx = sub_dt.field_names.index("value") || 0
-            tr_idx = sub_dt.field_names.index("is_truncated") || 1
-            return {col.children[val_idx], col.children[tr_idx].as?(Arrow::BooleanArray)}
-          end
-        end
+        # `vortex.bounded_max` states are `{bound, unknown}`: an unknown bound is null as well.
+        return {col.children[0], nil} if col.is_a?(Arrow::StructArray)
 
         trunc : Arrow::BooleanArray? = nil
         if tn = trunc_name
@@ -3017,6 +3618,9 @@ module Arrow
       @metrics : Arrow::Stats::ReadMetrics?
       @dict_cache = {} of UInt64 => Arrow::ColumnArray
       @range_idx : Int32 = 0
+      # Segments of a remote file fetched for all ranges before `@ahead_until`.
+      @ahead : IO?
+      @ahead_until : Int32 = 0
       @rows_emitted : Int64 = 0_i64
       @closed : Bool = false
 
@@ -3047,14 +3651,24 @@ module Arrow
             remaining = nil
           end
 
+          io = @io
+          if io.is_a?(::ObjectStore::RangeReadIO)
+            if @range_idx >= @ahead_until && remaining.nil?
+              @ahead, @ahead_until = Reader.prefetch_ahead(io, @metadata, @ranges, @range_idx, @col_indices, @dict_cache)
+            end
+            io = @ahead || io
+          end
           rs, re = @ranges[@range_idx]
-          @range_idx += 1
           if rem = remaining
             re = Math.min(re, rs + rem)
           end
-          next if re <= rs
+          if re <= rs
+            @range_idx += 1
+            next
+          end
 
-          batch = Reader.read_range(@io, @metadata, rs, re, @col_indices, @pool, @dict_cache)
+          batch = Reader.read_range(io, @metadata, rs, re, @col_indices, @pool, @dict_cache)
+          @range_idx += 1 # only now: a failed range is read again, not skipped
           @rows_emitted += batch.row_count.to_i64
           @metrics.try(&.record_row_group_read)
           return batch
@@ -3067,6 +3681,7 @@ module Arrow
       def close : Nil
         return if @closed
         @closed = true
+        @ahead = nil
         @dict_cache.each_value(&.release)
         @dict_cache.clear
       end
@@ -3123,12 +3738,13 @@ module Arrow
       def open_stream(io : IO, options : Arrow::File::ReadOptions = Arrow::File::ReadOptions.new) : Arrow::BatchStream
         options.cancellation.try(&.check!)
         meta = Reader.read_metadata(io)
-        if empty = preflight_stream(meta.schema, options)
+        full_schema = options.projection ? meta.lookup_schema : meta.schema
+        col_indices = options.projection || (0...full_schema.size).to_a
+        out_schema = meta.project_schema(col_indices)
+        if empty = preflight_stream(full_schema, options)
           return empty
         end
 
-        col_indices = options.projection || (0...meta.schema.size).to_a
-        out_schema = meta.schema.project(col_indices)
         options.metrics.try(&.record_files_read)
 
         ranges = meta.chunk_ranges
@@ -3137,7 +3753,7 @@ module Arrow
         active_ranges = if options.predicates.empty?
                           ranges
                         else
-                          filter_cols = Reader.collect_zone_predicate_cols(options.predicates, meta.schema)
+                          filter_cols = Reader.collect_zone_predicate_cols(options.predicates, full_schema)
                           zone_maps = if filter_cols.empty?
                                         {} of Int32 => CachedZoneMap
                                       else
@@ -3162,7 +3778,7 @@ module Arrow
                           kept = Array({Int64, Int64}).new(ranges.size)
                           pruned = 0
                           ranges.each do |(rs, re)|
-                            if ZonePruner.can_prune_range?(rs, re, zone_maps, meta.schema, options.predicates)
+                            if ZonePruner.can_prune_range?(rs, re, zone_maps, full_schema, options.predicates)
                               pruned += 1
                             else
                               kept << {rs, re}

@@ -2,26 +2,6 @@ require "zstd"
 
 module Arrow
   module Vortex
-    # :nodoc:
-    @[Link(ldflags: "#{__DIR__}/../../../native/libvortex_pco_shim.a")]
-    lib LibVortexPco
-      fun vortex_pco_decompress(
-        ptype : UInt8,
-        header_ptr : UInt8*,
-        header_len : LibC::SizeT,
-        chunk_meta_ptrs : UInt8**,
-        chunk_meta_lens : LibC::SizeT*,
-        n_chunks : LibC::SizeT,
-        chunk_page_counts : UInt32*,
-        page_ptrs : UInt8**,
-        page_lens : LibC::SizeT*,
-        page_n_values : UInt32*,
-        total_pages : LibC::SizeT,
-        out_ptr : UInt8*,
-        out_len : LibC::SizeT,
-      ) : Int32
-    end
-
     # Thin delegation to `::Zstd` preserving the `Arrow::Vortex::ZstdCodec` API
     # and wrapping `::Zstd::Error` in `Arrow::Vortex::Error`.
     #
@@ -93,57 +73,21 @@ module Arrow
         raise Error.new(ex.message)
       end
 
+      # Raises if `src` is too small to possibly hold `size` bytes (each block of at least
+      # 4 bytes yields at most 128 KiB), before anything of that size is allocated.
+      def check_ratio(src : Bytes, size : Int32) : Nil
+        raise Error.new("Zstd frame of #{src.size} bytes cannot hold #{size} bytes") if size < 0 || size > src.size.to_i64 * 32_768
+      end
+
       # Decompresses a self-describing Zstd frame whose content size is stored in the frame header.
       def decompress_frame(src : Bytes) : Bytes
         return Bytes.empty if src.empty?
+        if size = ::Zstd.decompressed_size(src)
+          check_ratio(src, size > Int32::MAX ? -1 : size.to_i32)
+        end
         ::Zstd.decompress(src)
       rescue ex : ::Zstd::Error
         raise Error.new(ex.message)
-      end
-    end
-
-    # Pco (Pcodec) numerical decompression wrapper backed by the bundled
-    # Rust `native/pco_shim` static library (`libvortex_pco_shim.a`).
-    module PcoCodec
-      extend self
-
-      # Decompresses Pco-encoded chunks and pages for `ptype` into a contiguous
-      # little-endian byte buffer of `total_values * ptype.byte_width` bytes.
-      def decompress(
-        ptype : PType,
-        header : Bytes,
-        chunk_metas : Array(Bytes),
-        chunk_page_counts : Array(UInt32),
-        pages : Array(Bytes),
-        page_n_values : Array(UInt32),
-        total_values : Int32,
-      ) : Bytes
-        out_len = total_values * ptype.byte_width
-        return Bytes.empty if out_len == 0
-        dst = Bytes.new(out_len)
-
-        cm_ptrs = chunk_metas.map(&.to_unsafe)
-        cm_lens = chunk_metas.map { |b| LibC::SizeT.new(b.size) }
-        p_ptrs = pages.map(&.to_unsafe)
-        p_lens = pages.map { |b| LibC::SizeT.new(b.size) }
-
-        rc = LibVortexPco.vortex_pco_decompress(
-          ptype.value,
-          header.to_unsafe,
-          LibC::SizeT.new(header.size),
-          cm_ptrs.empty? ? Pointer(Pointer(UInt8)).null : cm_ptrs.to_unsafe,
-          cm_lens.empty? ? Pointer(LibC::SizeT).null : cm_lens.to_unsafe,
-          LibC::SizeT.new(chunk_metas.size),
-          chunk_page_counts.empty? ? Pointer(UInt32).null : chunk_page_counts.to_unsafe,
-          p_ptrs.empty? ? Pointer(Pointer(UInt8)).null : p_ptrs.to_unsafe,
-          p_lens.empty? ? Pointer(LibC::SizeT).null : p_lens.to_unsafe,
-          page_n_values.empty? ? Pointer(UInt32).null : page_n_values.to_unsafe,
-          LibC::SizeT.new(pages.size),
-          dst.to_unsafe,
-          LibC::SizeT.new(out_len)
-        )
-        raise Error.new("Pco decompression failed with code #{rc} for ptype=#{ptype}") if rc != 0
-        dst
       end
     end
   end

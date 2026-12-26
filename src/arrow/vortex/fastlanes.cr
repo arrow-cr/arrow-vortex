@@ -304,6 +304,22 @@ module Arrow
         end
       end
 
+      # Raises unless `packed` holds the whole `bit_width`-packed chunk containing `last_idx`.
+      # The unpackers below trust their caller to have checked this.
+      def check_packed(packed : Bytes, last_idx : Int32, bit_width : Int32, t : T.class) : Nil forall T
+        if bit_width < 0 || bit_width > sizeof(T) * 8
+          raise Error.new("FastLanes bit width #{bit_width} out of range for #{sizeof(T) * 8}-bit values")
+        end
+        needed = ((last_idx >> 10).to_i64 + 1) * 128 * bit_width
+        raise Error.new("FastLanes buffer holds #{packed.size} bytes, needs #{needed}") if last_idx < 0 || packed.size < needed
+      end
+
+      # Bounds-checked `unpack_element`.
+      def unpack_checked(packed : Bytes, elem_idx : Int32, bit_width : Int32, t : T.class) : T forall T
+        check_packed(packed, elem_idx, bit_width, T)
+        unpack_element(packed.to_unsafe, elem_idx, bit_width, T)
+      end
+
       # Unpacks a single 1024-element FastLanes bit-packed chunk of unsigned `T` (UInt8/UInt16/UInt32/UInt64).
       def unpack_chunk(packed : Bytes, chunk_byte_offset : Int32, bit_width : Int32, t : T.class, dst : Slice(T)) : Nil forall T
         if bit_width == 0
@@ -651,7 +667,7 @@ module Arrow
       def transpose_bits(src_valid : Arrow::ValidityBitmap, orig_len : Int32, padded_len : Int32, pool : Arrow::MemoryPool) : Arrow::ValidityBitmap
         num_chunks = (padded_len + CHUNK - 1) // CHUNK
         words = Arrow::ValidityBitmap.words_for_bits(padded_len)
-        buf = Arrow::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
+        buf = Arrow::AlignedBuffer.allocate(words.to_i64 * 8, pool: pool, zero: true)
         dst = buf.data_ptr
         num_chunks.times do |c|
           base_bit = c * CHUNK
@@ -683,7 +699,7 @@ module Arrow
         end
 
         words = Arrow::ValidityBitmap.words_for_bits(out_len)
-        buf = Arrow::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
+        buf = Arrow::AlignedBuffer.allocate(words.to_i64 * 8, pool: pool, zero: true)
         dst = buf.data_ptr
         out_len.times do |i|
           bit_idx = offset + i
@@ -724,6 +740,12 @@ module Arrow
     # end
     # ```
     module Alp
+      # :nodoc:
+      def valid_exponents?(e : Int32, f : Int32, ptype : PType) : Bool
+        limit = ptype.f32? ? F10_F32.size : F10_F64.size
+        0 <= e < limit && 0 <= f < limit
+      end
+
       # :nodoc:
       F10_F32 = StaticArray[
         1.0_f32, 1e1_f32, 1e2_f32, 1e3_f32, 1e4_f32, 1e5_f32,
@@ -878,6 +900,8 @@ module Arrow
         end
 
         {best_e, best_f, encoded, patch_indices, patch_values}
+      ensure
+        Arrow.keep_alive(col)
       end
 
       # Pure-Crystal ALP F32 encoder returning `{exp_e, exp_f, encoded_i32, patch_indices, patch_values}`
@@ -990,6 +1014,8 @@ module Arrow
         end
 
         {best_e, best_f, encoded, patch_indices, patch_values}
+      ensure
+        Arrow.keep_alive(col)
       end
 
       # Pool-backed zero-GC ALP F64 encoder writing directly into an `AlignedBuffer`.
@@ -1237,6 +1263,8 @@ module Arrow
           enc_buf.release
           raise ex
         end
+      ensure
+        Arrow.keep_alive(col, enc_buf)
       end
 
       # Pool-backed zero-GC ALP F32 encoder writing directly into an `AlignedBuffer`.
@@ -1403,6 +1431,8 @@ module Arrow
           enc_buf.release
           raise ex
         end
+      ensure
+        Arrow.keep_alive(col, enc_buf)
       end
 
       extend self
@@ -1445,6 +1475,8 @@ module Arrow
           raise Error.new("LZ4 prepended uncompressed size overflow: #{expected}")
         end
         return Bytes.empty if expected == 0_u32 && src.size == 4
+        # An LZ4 block cannot expand by more than 255x.
+        raise Error.new("LZ4 block of #{src.size} bytes cannot hold #{expected} bytes") if expected > src.size.to_u64 * 255
         decompress_block(src[4..], expected.to_i32)
       end
 
@@ -1495,8 +1527,17 @@ module Arrow
 
       # :nodoc:
       struct SymKey
+        # Slot count of the lossy hash table that `fsst-rs` rebuilds from a stored symbol table.
+        OFFICIAL_SLOTS = 2048
+
         getter word : UInt64
         getter len : UInt8
+
+        # Slot this symbol of 3 or more bytes occupies in `fsst-rs`'s lossy hash table.
+        def official_slot : Int32
+          prefix = @word & 0xFFFFFF_u64
+          ((prefix &* 2_971_215_073_u64 ^ (prefix >> 15)) & (OFFICIAL_SLOTS - 1)).to_i32
+        end
 
         def initialize(@word : UInt64, @len : UInt8)
         end
@@ -1873,6 +1914,8 @@ module Arrow
         codes_offsets[len] = comp_io.pos.to_u32
 
         {table.symbols, table.symbol_lengths, comp_io.to_slice, uncomp_lens, codes_offsets}
+      ensure
+        Arrow.keep_alive(col)
       end
 
       # Zero-GC pool-backed FSST trainer + compressor returning the compressed data
@@ -1918,7 +1961,12 @@ module Arrow
         table = train_table(sample)
 
         ul_buf = Arrow::AlignedBuffer.allocate(len.to_i64 * 4_i64, pool: pool, zero: has_nulls)
-        co_buf = Arrow::AlignedBuffer.allocate((len + 1).to_i64 * 4_i64, pool: pool, zero: false)
+        co_buf = begin
+          Arrow::AlignedBuffer.allocate((len + 1).to_i64 * 4_i64, pool: pool, zero: false)
+        rescue ex
+          ul_buf.release
+          raise ex
+        end
         begin
           ul_ptr = ul_buf.as_ptr(UInt32)
           co_ptr = co_buf.as_ptr(UInt32)
@@ -1944,6 +1992,8 @@ module Arrow
           co_buf.release
           raise ex
         end
+      ensure
+        Arrow.keep_alive(col)
       end
 
       # Pool-backed variant returning off-GC `UInt32Array`s for `uncomp_lens` and
@@ -2029,6 +2079,8 @@ module Arrow
           out_buf.release
           raise ex
         end
+      ensure
+        Arrow.keep_alive(col, out_buf)
       end
 
       {% if flag?(:execution_context) %}
@@ -2149,8 +2201,9 @@ module Arrow
 
           total_comp = 0_i64
           part_lens.each { |pl| total_comp += pl }
-          comp_buf = Arrow::AlignedBuffer.allocate(Math.max(1_i64, total_comp), pool: pool, zero: false)
+          comp_buf : Arrow::AlignedBuffer? = nil
           begin
+            comp_buf = Arrow::AlignedBuffer.allocate(Math.max(1_i64, total_comp), pool: pool, zero: false)
             dst_ptr = comp_buf.data_ptr
 
             byte_off = 0_i64
@@ -2178,11 +2231,13 @@ module Arrow
             co_ptr[len] = total_comp.to_u32
             {comp_buf, total_comp.to_i32}
           rescue ex
-            comp_buf.release
+            comp_buf.try(&.release)
             raise ex
           ensure
             part_bufs.each(&.try(&.release))
           end
+        ensure
+          Arrow.keep_alive(col, comp_buf)
         end
       {% end %}
 
@@ -2319,8 +2374,17 @@ module Arrow
           end
 
           next_syms = Array(Bytes).new(Math.min(candidates.size, MAX_SYMBOLS))
+          slot_taken = StaticArray(Bool, SymKey::OFFICIAL_SLOTS).new(false)
           candidates.each do |sk, _gain|
             break if next_syms.size >= MAX_SYMBOLS
+            # Official readers recompress filter literals with this table: they abort if two
+            # symbols share a slot, and match a trailing NUL against zero padding.
+            next if sk.len > 1 && sk.word >> ((sk.len - 1) * 8) == 0
+            if sk.len >= 3
+              slot = sk.official_slot
+              next if slot_taken[slot]
+              slot_taken[slot] = true
+            end
             next_syms << sk.to_bytes
           end
           table = SymbolTable.new(next_syms, short_tab_storage, hash_tab_storage)
@@ -2540,7 +2604,10 @@ module Arrow
         def get_or_prepare_by_key(cache_key : UInt64, symbols : Bytes, symbol_lengths : Bytes) : DecodeTable
           return DecodeTable.new(symbols, symbol_lengths) if @max_entries <= 0
 
-          tag = Fsst.quick_table_tag(symbols, symbol_lengths)
+          # The key identifies a position, not a file: two files often have different tables
+          # of the same size there, so the tag has to cover every symbol.
+          h_lo, h_hi = hash_table_128(symbols, symbol_lengths)
+          tag = h_lo ^ h_hi.rotate_left(32)
           s_len = symbols.size
           l_len = symbol_lengths.size
 
@@ -2747,6 +2814,7 @@ module Arrow
         dst_ptr : Pointer(UInt8),
         expected_len : Int32,
       ) : Int32
+        return 0 if src_len <= 0 # `pend - 4` would wrap around for a null pointer
         p = src_ptr
         pend = src_ptr + src_len
         out_p = dst_ptr
@@ -2845,6 +2913,7 @@ module Arrow
         dst_ptr : Pointer(UInt8),
         expected_len : Int32,
       ) : Int32
+        return 0 if src_len <= 0 # `pend - 8` would wrap around for a null pointer
         p = src_ptr
         pend = src_ptr + src_len
         out_p = dst_ptr
@@ -3059,6 +3128,8 @@ module Arrow
           expected_len,
         )
         buf[0, out_len]
+      ensure
+        Arrow.keep_alive(buf)
       end
     end
   end

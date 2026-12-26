@@ -164,6 +164,9 @@ module Arrow
     # decoded.as_i64 # => 42_i64
     # ```
     struct VortexScalar
+      # Deepest nesting of lists, variants and unions that `from_proto` reads.
+      private MAX_DEPTH = 100
+
       # Discriminant identifying the active variant stored in a `VortexScalar`.
       enum Kind
         Null
@@ -176,6 +179,10 @@ module Arrow
         Bytes
         List
         F16
+        # `#bytes_val` holds the `DType` message and `#list_val` the single value.
+        Variant
+        # `#u64_val` holds the type id and `#list_val` the single value.
+        Union
       end
 
       # Active variant discriminant.
@@ -297,14 +304,15 @@ module Arrow
         @bool_val
       end
 
-      # Returns the signed 64-bit integer payload.
+      # Returns the integer payload as signed 64-bit, whichever signedness it was stored with.
       def as_i64 : Int64
-        @i64_val
+        @kind.int64? ? @i64_val : @u64_val.to_i64!
       end
 
-      # Returns the unsigned 64-bit integer payload.
+      # Returns the integer payload as unsigned 64-bit, whichever signedness it was stored with
+      # (or raw `F16` bits).
       def as_u64 : UInt64
-        @u64_val
+        @kind.int64? ? @i64_val.to_u64! : @u64_val
       end
 
       # Returns the 32-bit float payload.
@@ -348,12 +356,27 @@ module Arrow
             end
           when .f16?
             w.write_uint64_field(10, @u64_val, emit_default: true)
+          when .variant?
+            w.write_message(11) do |vw|
+              vw.write_bytes_field(1, @bytes_val, emit_empty: true)
+              vw.write_bytes_field(2, @list_val[0].to_proto, emit_empty: true)
+            end
+          when .union?
+            w.write_message(12) do |uw|
+              uw.write_uint64_field(1, @u64_val)
+              uw.write_bytes_field(2, @list_val[0].to_proto, emit_empty: true)
+            end
           end
         end
       end
 
       # Decodes a `VortexScalar` from a `vortex.scalar.ScalarValue` Protobuf byte slice.
       def self.from_proto(bytes : Bytes) : VortexScalar
+        from_proto(bytes, 0)
+      end
+
+      private def self.from_proto(bytes : Bytes, depth : Int32) : VortexScalar
+        raise Error.new("Vortex scalar is nested deeper than #{MAX_DEPTH}") if depth > MAX_DEPTH
         return VortexScalar.null if bytes.empty?
         r = ::Protobuf::SliceReader.new(bytes)
         r.each_field do |field, wire|
@@ -380,7 +403,7 @@ module Arrow
             items = [] of VortexScalar
             lr.each_field do |lf, lw|
               if lf == 1 && lw == ::Protobuf::WIRE_LEN
-                items << from_proto(lr.read_slice)
+                items << from_proto(lr.read_slice, depth + 1)
               else
                 lr.skip_field(lw, lf)
               end
@@ -388,6 +411,21 @@ module Arrow
             return VortexScalar.new(Kind::List, list_val: items)
           when 10
             return VortexScalar.new(Kind::F16, u64_val: r.read_varint)
+          when 11, 12
+            type_id = 0_u64
+            dtype = Bytes.empty
+            value = VortexScalar.null
+            r.read_sub_reader.tap do |nested|
+              nested.each_field do |nf, nw|
+                case {nf, nw}
+                when {1, ::Protobuf::WIRE_VARINT} then type_id = nested.read_varint
+                when {1, ::Protobuf::WIRE_LEN}    then dtype = nested.read_slice
+                when {2, ::Protobuf::WIRE_LEN}    then value = from_proto(nested.read_slice, depth + 1)
+                else                                   nested.skip_field(nw, nf)
+                end
+              end
+            end
+            return VortexScalar.new(field == 11 ? Kind::Variant : Kind::Union, u64_val: type_id, bytes_val: dtype, list_val: [value])
           else
             r.skip_field(wire, field)
           end

@@ -12,14 +12,20 @@ require "object-store"
 require "./arrow/vortex/proto"
 require "./arrow/vortex/native"
 require "./arrow/vortex/dtype"
+require "./arrow/vortex/basic_types"
+require "./arrow/vortex/pco"
+require "./arrow/vortex/pco_encoder"
 require "./arrow/vortex/fastlanes"
 require "./arrow/vortex/encodings"
+require "./arrow/vortex/extended_encodings"
+require "./arrow/vortex/onpair_encoder"
 require "./arrow/vortex/layout"
 require "./arrow/vortex/file"
+require "./arrow/vortex/range_blocks"
 
 # Apache Arrow for Crystal namespace.
 module Arrow
-  # Vortex 0.76.0 wire-compatible columnar file format reader, writer,
+  # Vortex wire-compatible columnar file format reader, writer,
   # cascading BtrBlocks-style codec suite, and `Arrow::File::Format`
   # implementation for Crystal Arrow.
   #
@@ -53,6 +59,6 @@ module Arrow
   # ```
   module Vortex
     # Semantic version of the `arrow-vortex` shard.
-    VERSION = "1.0.0"
+    VERSION = "1.0.1"
   end
 end

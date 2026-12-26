@@ -27,10 +27,18 @@ module Arrow
     LAYOUT_ZONED = "vortex.zoned"
     # Wire ID for legacy `vortex.stats` zone-map layouts (`Footer.layout_specs`).
     LAYOUT_STATS = "vortex.stats"
+    # Wire ID for zone-map layouts with several zone maps (`Footer.layout_specs`).
+    LAYOUT_ZONED_V2 = "vortex.zoned.v2"
+    # Wire ID for layouts that attach locating indexes to a data child (`Footer.layout_specs`).
+    LAYOUT_INDEXED = "vortex.indexed"
+    # Wire ID for lists split into elements, offsets and validity (`Footer.layout_specs`).
+    LAYOUT_LIST = "vortex.list"
+    # Wire ID for variants split into a core and a typed column (`Footer.layout_specs`).
+    LAYOUT_VARIANT = "vortex.variant"
 
-    # Registry for custom transparent wrapper layout IDs whose first child (`children[0]`)
+    # Registry for transparent wrapper layout IDs, built-in and custom, whose first child (`children[0]`)
     # delegates directly to the underlying data layout.
-    @@transparent_layouts = Set(String).new
+    @@transparent_layouts = Set{LAYOUT_INDEXED, LAYOUT_ZONED_V2}
     @@transparent_layouts_lock = Sync::RWLock.new
 
     # Registers a custom transparent wrapper layout `id` whose first child (`children[0]`)
@@ -351,16 +359,16 @@ module Arrow
 
       # Deserializes a `LayoutNode` tree from a `layout.fbs::Layout` FlatBuffer byte slice.
       def self.from_flatbuffer(bytes : Bytes) : LayoutNode
-        read_fb(FB::Table.root(bytes))
+        read_fb(FB::Table.root(bytes), TreeBudget.new(bytes))
       end
 
       # :nodoc:
-      def self.read_fb(t : FB::Table) : LayoutNode
+      def self.read_fb(t : FB::Table, budget : TreeBudget) : LayoutNode
         enc = t.get_u16(0)
         rc = t.get_u64(1)
         meta = t.get_byte_vector(2) || Bytes.empty
         meta_copy = meta.empty? ? Bytes.empty : Bytes.new(meta.size).tap { |dst| meta.copy_to(dst) }
-        children = t.get_table_vector(3).map { |ct| read_fb(ct) }
+        children = budget.node { t.get_table_vector(3).map { |ct| read_fb(ct, budget) } }
         segments = if info = t.vector_info(4)
                      dpos, len = info
                      Array(UInt32).new(len) { |i| t.read_u32(dpos + i * 4) }
@@ -394,6 +402,25 @@ module Arrow
         new(tree)
       rescue ex : ::Protobuf::Error
         raise Error.new(ex.message)
+      end
+    end
+
+    # :nodoc:
+    # Metadata of `vortex.list` layouts: the integer type of the offsets.
+    module ListLayoutMeta
+      def self.parse(bytes : Bytes) : PType
+        ptype = PType::U8
+        r = ::Protobuf::SliceReader.new(bytes)
+        r.each_field do |field, wire|
+          if field == 1 && wire == ::Protobuf::WIRE_VARINT
+            value = r.read_varint
+            ptype = PType.from_value?(value) || raise Error.new("Unknown Vortex list offset type #{value}")
+          else
+            r.skip_field(wire, field)
+          end
+        end
+        raise Error.new("Vortex list offsets cannot be #{ptype}") unless ptype.integer?
+        ptype
       end
     end
 
@@ -434,6 +461,73 @@ module Arrow
       end
     end
 
+    # :nodoc:
+    # Shortens the bounds of long strings and bytes like the `vortex.bounded_min` and
+    # `vortex.bounded_max` aggregates.
+    module Bounds
+      extend self
+
+      # Bytes a bound may have, which is what official writers allow.
+      MAX_BYTES = 64
+
+      # Returns the longest prefix of `value`, or `nil` if it is short enough already.
+      def lower(value : VortexScalar) : VortexScalar?
+        case value.kind
+        when .string?
+          bytes = value.str_val.to_slice
+          bytes.size > MAX_BYTES ? VortexScalar.utf8(String.new(bytes[0, text_end(bytes)])) : nil
+        when .bytes?
+          bytes = value.bytes_val
+          bytes.size > MAX_BYTES ? VortexScalar.bytes(bytes[0, MAX_BYTES].dup) : nil
+        end
+      end
+
+      # Returns a short bound above `value`, a null scalar if there is none, or `nil` if `value`
+      # is short enough already.
+      def upper(value : VortexScalar) : VortexScalar?
+        case value.kind
+        when .string?
+          bytes = value.str_val.to_slice
+          bytes.size > MAX_BYTES ? next_text(bytes[0, text_end(bytes)]) : nil
+        when .bytes?
+          bytes = value.bytes_val
+          return nil unless bytes.size > MAX_BYTES
+          last = (0...MAX_BYTES).reverse_each.find { |i| bytes[i] != 0xff_u8 } || return VortexScalar.null
+          bound = bytes[0, last + 1].dup
+          bound[last] += 1
+          VortexScalar.bytes(bound)
+        end
+      end
+
+      # Where to cut `bytes` without splitting a character.
+      private def text_end(bytes : Bytes) : Int32
+        at = MAX_BYTES
+        while at > 0 && (bytes[at] & 0xc0) == 0x80
+          at -= 1
+        end
+        at
+      end
+
+      # The smallest string above all that start with `prefix`, which replaces its last character
+      # that has a successor no longer than itself.
+      private def next_text(prefix : Bytes) : VortexScalar
+        text = String.new(prefix)
+        return VortexScalar.null if text.empty? || !text.valid_encoding?
+        reader = Char::Reader.new(at_end: text)
+        loop do
+          char = reader.current_char
+          code = char.ord + 1
+          code = 0xe000 if code == 0xd800
+          if code <= Char::MAX_CODEPOINT && code.unsafe_chr.bytesize == char.bytesize
+            return VortexScalar.utf8(String.build { |str| str.write(prefix[0, reader.pos]); str << code.unsafe_chr })
+          end
+          break unless reader.has_previous?
+          reader.previous_char
+        end
+        VortexScalar.null
+      end
+    end
+
     # Parsed metadata for `vortex.stats` (legacy zone map) and `vortex.zoned` (0.76 aggregate zone map).
     #
     # ```
@@ -458,6 +552,8 @@ module Arrow
       getter max_trunc_field : String?
       # Field name holding per-zone null counts, if present.
       getter null_count_field : String?
+      # Field name holding per-zone NaN counts, if present (floating-point columns only).
+      getter nan_count_field : String?
 
       # Creates a `ZoneLayoutMeta` descriptor.
       def initialize(
@@ -468,6 +564,7 @@ module Arrow
         @min_trunc_field : String? = nil,
         @max_trunc_field : String? = nil,
         @null_count_field : String? = nil,
+        @nan_count_field : String? = nil,
       )
       end
 
@@ -478,7 +575,14 @@ module Arrow
         pb = Proto.encode do |w|
           w.write_uint32_field(1, zone_len)
           aggregate_ids.each do |id|
-            w.write_message(2) { |sw| sw.write_string_field(1, id, emit_empty: true) }
+            w.write_message(2) do |sw|
+              sw.write_string_field(1, id, emit_empty: true)
+              if id.in?("vortex.bounded_min", "vortex.bounded_max")
+                options = Bytes.new(8)
+                IO::ByteFormat::LittleEndian.encode(Bounds::MAX_BYTES.to_u64, options)
+                sw.write_bytes_field(2, options)
+              end
+            end
           end
         end
         result = Bytes.new(1 + pb.size)
@@ -487,26 +591,39 @@ module Arrow
         result
       end
 
-      # Builds the `Struct` DType for `vortex.zoned` stats (`vortex.min`, `vortex.max`, `vortex.null_count`).
-      def self.zoned_stats_dtype(col_dtype : DType, include_min_max : Bool = true) : DType
+      # Builds the `Struct` DType for `vortex.zoned` stats (`vortex.min`, `vortex.max`, `vortex.null_count`,
+      # and `vortex.nan_count` for floating-point columns). With `bounded`, the bounds are
+      # `vortex.bounded_min` and `vortex.bounded_max`, which need not be values of the zone.
+      def self.zoned_stats_dtype(col_dtype : DType, include_min_max : Bool = true, bounded : Bool = false) : DType
         names = [] of String
         dtypes = [] of DType
         if include_min_max && supports_min_max?(col_dtype)
           nd = col_dtype.as_nullable
-          names << "vortex.min"
+          names << (bounded ? "vortex.bounded_min" : "vortex.min")
           dtypes << nd
-          names << "vortex.max"
-          dtypes << nd
+          names << (bounded ? "vortex.bounded_max" : "vortex.max")
+          dtypes << (bounded ? bounded_max_dtype(col_dtype) : nd)
         end
         names << "vortex.null_count"
         dtypes << DType.primitive(PType::U64, true)
+        if include_min_max && counts_nans?(col_dtype)
+          names << "vortex.nan_count"
+          dtypes << DType.primitive(PType::U64, true)
+        end
         DType.struct(names, dtypes, nullable: false)
+      end
+
+      # Returns `true` if min/max bounds of `dtype` say nothing about NaN rows, which must
+      # then be counted separately.
+      def self.counts_nans?(dtype : DType) : Bool
+        stor = dtype.storage_dtype
+        stor.tag.primitive? && stor.ptype.try(&.float?) == true
       end
 
       # Returns `true` if `dtype` supports ordered min/max zone-map statistics.
       def self.supports_min_max?(dtype : DType) : Bool
         case dtype.tag
-        when .primitive?, .bool?, .utf8?, .binary?
+        when .primitive?, .bool?, .utf8?, .binary?, .decimal?, .fixed_size_binary?
           true
         when .extension?
           supports_min_max?(dtype.storage_dtype)
@@ -528,6 +645,7 @@ module Arrow
         min_tf : String? = nil
         max_tf : String? = nil
         nc_f : String? = nil
+        nan_f : String? = nil
 
         (0...9).each do |bit|
           byte_idx = bit >> 3
@@ -542,15 +660,19 @@ module Arrow
             dtypes << st_dt.as_nullable
             names << "max_is_truncated"
             dtypes << DType.bool(false)
-            max_f = "max"
-            max_tf = "max_is_truncated"
+            if supports_min_max?(col_dtype)
+              max_f = "max"
+              max_tf = "max_is_truncated"
+            end
           when .min?
             names << "min"
             dtypes << st_dt.as_nullable
             names << "min_is_truncated"
             dtypes << DType.bool(false)
-            min_f = "min"
-            min_tf = "min_is_truncated"
+            if supports_min_max?(col_dtype)
+              min_f = "min"
+              min_tf = "min_is_truncated"
+            end
           when .null_count?
             names << "null_count"
             dtypes << st_dt.as_nullable
@@ -558,10 +680,11 @@ module Arrow
           else
             names << legacy_stat_name(stat)
             dtypes << st_dt.as_nullable
+            nan_f = "nan_count" if stat.na_n_count?
           end
         end
 
-        new(zone_len, DType.struct(names, dtypes, nullable: false), min_f, max_f, min_tf, max_tf, nc_f)
+        new(zone_len, DType.struct(names, dtypes, nullable: false), min_f, max_f, min_tf, max_tf, nc_f, nan_f)
       end
 
       # Parses Vortex 0.76 `vortex.zoned` metadata (`[version=1][ZonedMetadata protobuf]`) for `col_dtype`.
@@ -598,12 +721,16 @@ module Arrow
         min_tf : String? = nil
         max_tf : String? = nil
         nc_f : String? = nil
+        nan_f : String? = nil
 
         specs.each do |sid, _sopts|
+          # An aggregate of unknown shape makes the position of every other field unknown.
+          return nil unless known_aggregate?(sid)
           st_dt = aggregate_state_dtype(col_dtype, sid)
           next unless st_dt
           names << sid
           dtypes << st_dt.as_nullable
+          next unless sid.in?("vortex.null_count", "vortex.nan_count") || supports_min_max?(col_dtype)
           case sid
           when "vortex.min"
             min_f = sid
@@ -615,10 +742,33 @@ module Arrow
             max_f ||= sid
           when "vortex.null_count"
             nc_f = sid
+          when "vortex.nan_count"
+            nan_f = sid
           end
         end
 
-        new(zone_len, DType.struct(names, dtypes, nullable: false), min_f, max_f, min_tf, max_tf, nc_f)
+        new(zone_len, DType.struct(names, dtypes, nullable: false), min_f, max_f, min_tf, max_tf, nc_f, nan_f)
+      end
+
+      # Parses `vortex.zoned.v2` metadata, a list of `vortex.zoned` messages, returning the zone
+      # map with the shortest zones that has bounds, or else null counts, and its child index.
+      def self.parse_zoned_v2(bytes : Bytes, col_dtype : DType) : {ZoneLayoutMeta, Int32}?
+        found = [] of {ZoneLayoutMeta, Int32}
+        r = ::Protobuf::SliceReader.new(bytes)
+        child = 0
+        r.each_field do |field, wire|
+          if field == 1 && wire == ::Protobuf::WIRE_LEN
+            child += 1
+            message = r.read_slice
+            versioned = Bytes.new(message.size + 1, 1_u8)
+            message.copy_to(versioned + 1)
+            meta = parse_zoned(versioned, col_dtype)
+            found << {meta, child} if meta && meta.zone_len > 0 && (meta.min_field || meta.max_field || meta.null_count_field)
+          else
+            r.skip_field(wire, field)
+          end
+        end
+        found.min_by? { |meta, _| {meta.min_field || meta.max_field ? 0 : 1, meta.zone_len} }
       end
 
       private def self.legacy_stat_name(stat : StatKind) : String
@@ -642,7 +792,7 @@ module Arrow
         when .is_constant?, .is_sorted?, .is_strict_sorted?
           DType.bool(false)
         when .max?, .min?
-          supports_min_max?(col_dtype) ? col_dtype : nil
+          col_dtype.tag.null? ? nil : col_dtype
         when .sum?
           case eff.tag
           when .bool? then DType.primitive(PType::U64, false)
@@ -655,6 +805,7 @@ module Arrow
             else
               DType.primitive(PType::F64, false)
             end
+          when .decimal? then DType.decimal(Math.min(eff.decimal_precision.to_i32 + 10, 76).to_u8, eff.decimal_scale, false)
           else
             nil
           end
@@ -667,29 +818,80 @@ module Arrow
         end
       end
 
-      private def self.aggregate_state_dtype(col_dtype : DType, id : String) : DType?
-        eff = col_dtype.tag.extension? ? col_dtype.storage_dtype : col_dtype
+      # Types official writers may store zone bounds for. Bounds of lists are only accounted
+      # for in the struct's shape, as there are no predicates on lists.
+      private def self.stores_min_max?(dtype : DType) : Bool
+        case dtype.tag
+        when .extension?               then true
+        when .list?, .fixed_size_list? then dtype.element_dtype.try { |element| stores_min_max?(element) } || false
+        else                                supports_min_max?(dtype)
+        end
+      end
+
+      private def self.known_aggregate?(id : String) : Bool
         case id
-        when "vortex.min", "vortex.max"
-          supports_min_max?(col_dtype) ? col_dtype : nil
-        when "vortex.bounded_min", "vortex.bounded_max"
-          # BoundedMin/BoundedMax state is Struct { value: col_dtype.nullable, is_truncated: Bool(false) }
-          if eff.tag.utf8? || eff.tag.binary?
-            DType.struct(["value", "is_truncated"], [col_dtype.as_nullable, DType.bool(false)], nullable: false)
-          elsif supports_min_max?(col_dtype)
-            col_dtype
-          else
-            nil
-          end
-        when "vortex.is_constant", "vortex.is_sorted", "vortex.all_null", "vortex.all_non_null", "vortex.all_nan", "vortex.all_non_nan"
+        when "vortex.min", "vortex.max", "vortex.bounded_min", "vortex.bounded_max", "vortex.null_count", "vortex.nan_count",
+             "vortex.uncompressed_size_in_bytes", "vortex.count",
+             "vortex.all_null", "vortex.all_non_null", "vortex.all_nan", "vortex.all_non_nan", "vortex.sum"
+          true
+        else
+          false
+        end
+      end
+
+      # A null `bound` with `unknown` set means the maximum was too long to be rounded up.
+      private def self.bounded_max_dtype(col_dtype : DType) : DType
+        DType.struct(["bound", "unknown"], [col_dtype.as_nullable, DType.bool(false)], nullable: true)
+      end
+
+      private def self.aggregate_state_dtype(col_dtype : DType, id : String) : DType?
+        case id
+        when "vortex.min", "vortex.max", "vortex.bounded_min"
+          stores_min_max?(col_dtype) ? col_dtype : nil
+        when "vortex.bounded_max"
+          stores_min_max?(col_dtype) ? bounded_max_dtype(col_dtype) : nil
+        when "vortex.all_null", "vortex.all_non_null", "vortex.all_nan", "vortex.all_non_nan"
           DType.bool(false)
-        when "vortex.null_count", "vortex.nan_count", "vortex.count", "vortex.uncompressed_size_in_bytes"
+        when "vortex.nan_count"
+          legacy_stat_dtype(col_dtype, StatKind::NaNCount)
+        when "vortex.null_count", "vortex.count", "vortex.uncompressed_size_in_bytes"
           DType.primitive(PType::U64, false)
         when "vortex.sum"
           legacy_stat_dtype(col_dtype, StatKind::Sum)
         else
           nil
         end
+      end
+    end
+
+    # :nodoc:
+    # Returns bound `i` of a zone map column as a predicate compares it, or `nil` if there is
+    # none. Strings and bytes point into `col`. Decimals are unscaled; those beyond 128 bits
+    # are replaced by the nearest bound that still holds.
+    def self.zone_bound(col : Arrow::ColumnArray, i : Int32, lower : Bool) : Arrow::PredicateValue
+      return nil if i >= col.length || col.null?(i)
+      case col
+      when Arrow::Int8Array            then col.values_ptr[i]
+      when Arrow::Int16Array           then col.values_ptr[i]
+      when Arrow::Int32Array           then col.values_ptr[i]
+      when Arrow::Int64Array           then col.values_ptr[i]
+      when Arrow::UInt8Array           then col.values_ptr[i]
+      when Arrow::UInt16Array          then col.values_ptr[i]
+      when Arrow::UInt32Array          then col.values_ptr[i]
+      when Arrow::UInt64Array          then col.values_ptr[i]
+      when Arrow::Float16Array         then col.values_ptr[i].to_f32
+      when Arrow::Float32Array         then col.values_ptr[i]
+      when Arrow::Float64Array         then col.values_ptr[i]
+      when Arrow::Utf8ViewArray        then col.raw_bytes(i)
+      when Arrow::BinaryViewArray      then col.raw_bytes(i)
+      when Arrow::FixedSizeBinaryArray then col.raw_bytes(i)
+      when Arrow::Decimal128Array      then col.values_ptr[i]
+      when Arrow::BooleanArray         then col.raw_value(i)
+      when Arrow::Int256Array
+        value = col.values_ptr[i]
+        return value.to_i128! if value == Arrow::Int256.new(value.to_i128!)
+        return nil if value.negative? == lower
+        lower ? Int128::MAX : Int128::MIN
       end
     end
 
@@ -708,6 +910,8 @@ module Arrow
       getter max_trunc : Arrow::BooleanArray?
       # Optional per-zone null-count column.
       getter null_count_col : Arrow::ColumnArray?
+      # Optional per-zone NaN-count column (floating-point columns only).
+      getter nan_count_col : Arrow::ColumnArray?
       # Underlying `Arrow::StructArray` holding all decoded zone statistics columns.
       getter stats_struct : Arrow::StructArray
       # Optional explicit `{start_row, end_row}` bounds per zone for non-uniform chunks.
@@ -726,6 +930,7 @@ module Arrow
         @zone_ranges : Array({Int64, Int64})? = nil,
         @null_count_col : Arrow::ColumnArray? = nil,
         @total_rows : Int64 = 0_i64,
+        @nan_count_col : Arrow::ColumnArray? = nil,
       )
       end
 
@@ -736,7 +941,15 @@ module Arrow
 
       # Returns the recorded null count for zone `zi`, or `nil` if unavailable or null.
       def null_count_at(zi : Int32) : UInt64?
-        nc = @null_count_col
+        count_at(@null_count_col, zi)
+      end
+
+      # Returns the recorded NaN count for zone `zi`, or `nil` if unavailable or null.
+      def nan_count_at(zi : Int32) : UInt64?
+        count_at(@nan_count_col, zi)
+      end
+
+      private def count_at(nc : Arrow::ColumnArray?, zi : Int32) : UInt64?
         return nil unless nc
         return nil if zi < 0 || zi >= nc.length || nc.null?(zi)
         case nc
@@ -765,8 +978,8 @@ module Arrow
       # suitable for long-lived caching on `FileMetadata`.
       def to_cached : CachedZoneMap
         nz = num_zones
-        mins = extract_cached_bounds(@min_col, nz)
-        maxs = extract_cached_bounds(@max_col, nz)
+        mins = extract_cached_bounds(@min_col, nz, lower: true)
+        maxs = extract_cached_bounds(@max_col, nz, lower: false)
         mt = if mtc = @min_trunc
                Array(Bool).new(nz) { |i| !mtc.null?(i) && mtc.raw_value(i) }
              else
@@ -782,32 +995,16 @@ module Arrow
               else
                 nil
               end
-        CachedZoneMap.new(@zone_len, nz, mins, maxs, mt, xt, @zone_ranges, ncs, @total_rows)
+        nans = Array(UInt64?).new(nz) { |i| nan_count_at(i) } if @nan_count_col
+        CachedZoneMap.new(@zone_len, nz, mins, maxs, mt, xt, @zone_ranges, ncs, @total_rows, nans)
       end
 
-      private def extract_cached_bounds(col : Arrow::ColumnArray?, nz : Int32) : Array(CachedZoneBound)?
+      private def extract_cached_bounds(col : Arrow::ColumnArray?, nz : Int32, lower : Bool) : Array(CachedZoneBound)?
         return nil unless col
         Array(CachedZoneBound).new(nz) do |i|
-          if i >= col.length || col.null?(i)
-            nil
-          else
-            case col
-            when Arrow::Int8Array       then col.values_ptr[i].to_i64
-            when Arrow::Int16Array      then col.values_ptr[i].to_i64
-            when Arrow::Int32Array      then col.values_ptr[i].to_i64
-            when Arrow::Int64Array      then col.values_ptr[i]
-            when Arrow::UInt8Array      then col.values_ptr[i].to_u64
-            when Arrow::UInt16Array     then col.values_ptr[i].to_u64
-            when Arrow::UInt32Array     then col.values_ptr[i].to_u64
-            when Arrow::UInt64Array     then col.values_ptr[i]
-            when Arrow::Float32Array    then col.values_ptr[i].to_f64
-            when Arrow::Float64Array    then col.values_ptr[i]
-            when Arrow::Utf8ViewArray   then String.new(col.raw_bytes(i))
-            when Arrow::BinaryViewArray then col.raw_bytes(i).dup
-            when Arrow::Decimal128Array then col.values_ptr[i]
-            when Arrow::BooleanArray    then col.raw_value(i)
-            else                             nil
-            end
+          case bound = Vortex.zone_bound(col, i, lower)
+          when Bytes then col.is_a?(Arrow::Utf8ViewArray) ? String.new(bound) : bound.dup
+          else            bound
           end
         end
       end
@@ -841,6 +1038,8 @@ module Arrow
       getter zone_ranges : Array({Int64, Int64})?
       # Optional per-zone null counts.
       getter null_counts : Array(UInt64?)?
+      # Optional per-zone NaN counts (floating-point columns only).
+      getter nan_counts : Array(UInt64?)?
       # Total logical row count of the column.
       getter total_rows : Int64
 
@@ -855,7 +1054,13 @@ module Arrow
         @zone_ranges : Array({Int64, Int64})?,
         @null_counts : Array(UInt64?)?,
         @total_rows : Int64,
+        @nan_counts : Array(UInt64?)? = nil,
       )
+      end
+
+      # Returns the cached NaN count for zone `zi`, or `nil` if unavailable.
+      def nan_count_at(zi : Int32) : UInt64?
+        @nan_counts.try(&.[zi]?)
       end
 
       # Returns the cached null count for zone `zi`, or `nil` if unavailable.
@@ -911,25 +1116,42 @@ module Arrow
         return true if predicates.any?(&.kind.always_false?)
         return false if zone_maps.empty?
 
+        cols = Hash(String, Arrow::Stats::ColumnStats).new(initial_capacity: zone_maps.size)
+        types = literal_types(schema)
         if shared_zones = overlapping_shared_zones(range_start, range_end, zone_maps)
           return false if shared_zones.empty?
-          cols = Hash(String, Arrow::Stats::ColumnStats).new(initial_capacity: zone_maps.size)
           return shared_zones.all? do |zi|
             cols.clear
             zone_maps.each do |col_idx, zm|
-              cols[schema[col_idx].name] = zone_column_stats(zm, zi)
+              cols[schema[col_idx].name] = zone_column_stats(zm, zi, schema[col_idx].data_type)
             end
-            Arrow::Stats::Pruner.can_prune_all?(predicates, 2_i64, cols)
+            Arrow::Stats::Pruner.can_prune_all?(predicates, ROWS, cols, schema: types)
           end
         end
 
-        cols = Hash(String, Arrow::Stats::ColumnStats).new(initial_capacity: zone_maps.size)
         zone_maps.each do |col_idx, zm|
-          if merged = merged_column_stats(range_start, range_end, zm)
+          if merged = merged_column_stats(range_start, range_end, zm, schema[col_idx].data_type)
             cols[schema[col_idx].name] = merged
           end
         end
-        Arrow::Stats::Pruner.can_prune_all?(predicates, 2_i64, cols)
+        Arrow::Stats::Pruner.can_prune_all?(predicates, ROWS, cols, schema: types)
+      ensure
+        # The bounds in `cols` may be borrowed from the columns of the zone maps.
+        Arrow.keep_alive(zone_maps)
+      end
+
+      # Zones of different columns differ in length, so all statistics are scaled to two rows:
+      # no nulls, one for some, or two if all rows are null.
+      private ROWS = 2_i64
+
+      # The pruner compares the unscaled bounds of `Decimal128` columns only to unscaled
+      # literals. Wider decimals need the same.
+      private def literal_types(schema : Arrow::Schema) : Arrow::Schema
+        return schema unless schema.fields.any?(&.data_type.kind.decimal256?)
+        Arrow::Schema.new(schema.fields.map do |field|
+          type = field.data_type
+          type.kind.decimal256? ? field.with_data_type(Arrow::DataType.decimal128(38, type.decimal_scale)) : field
+        end)
       end
 
       private def overlapping_shared_zones(
@@ -974,96 +1196,63 @@ module Arrow
         range_start : Int64,
         range_end : Int64,
         zm : ColumnZoneMap | CachedZoneMap,
+        type : Arrow::DataType,
       ) : Arrow::Stats::ColumnStats?
         zones = overlapping_zones(range_start, range_end, zm)
         return nil if zones.nil? || zones.empty?
 
-        all_zero_nulls = true
-        all_full_nulls = true
-        any_missing_min = false
-        any_missing_max = false
-        acc = Arrow::Stats::ColumnStats.new
-
-        zones.each do |zi|
-          st = zone_column_stats(zm, zi)
-          all_zero_nulls = false if st.null_count != 0_i64
-          all_full_nulls = false if st.null_count < 2_i64
-          unless st.null_count >= 2_i64
-            any_missing_min = true if st.min.nil?
-            any_missing_max = true if st.max.nil?
-            acc = acc.merge(st)
-          end
+        merged = zone_column_stats(zm, zones[0], type)
+        rows = ROWS
+        zones.each(within: 1..) do |zi|
+          merged = merged.merge(zone_column_stats(zm, zi, type), rows, ROWS)
+          rows += ROWS
         end
-
-        eff_nc = all_full_nulls ? 2_i64 : (all_zero_nulls ? 0_i64 : 1_i64)
-        Arrow::Stats::ColumnStats.new(
-          null_count: eff_nc,
-          min: any_missing_min ? nil : acc.min,
-          max: any_missing_max ? nil : acc.max,
+        Arrow::Stats::ColumnStats.reported(
+          type,
+          min: merged.min,
+          max: merged.max,
+          null_count: merged.all_null?(rows) ? ROWS : (merged.null_count.clamp(0_i64, 1_i64) if merged.null_count_known?),
+          nan_count: (merged.nan_count.clamp(0_i64, 1_i64) if merged.nan_count_known?),
         )
       end
 
-      # Builds an `Arrow::Stats::ColumnStats` for zone `zi` normalized to a 2-row
-      # sentinel (`0` = zero nulls, `1` = mixed or unknown nulls, `2` = all null)
-      # so `Arrow::Stats::Pruner` remains sound even when `null_count` is absent.
       private def zone_column_stats(
         zm : ColumnZoneMap | CachedZoneMap,
         zi : Int32,
+        type : Arrow::DataType,
       ) : Arrow::Stats::ColumnStats
-        eff_nc = if nc = zm.null_count_at(zi)
-                   rc = zm.zone_row_count(zi)
-                   if rc > 0 && nc.to_i64 >= rc
-                     2_i64
-                   elsif nc == 0_u64
-                     0_i64
-                   else
-                     1_i64
-                   end
-                 else
-                   1_i64
-                 end
-
-        return Arrow::Stats::ColumnStats.new(null_count: 2_i64) if eff_nc == 2_i64
-
-        min_v : PredicateValue = nil
-        max_v : PredicateValue = nil
-        if zm.is_a?(CachedZoneMap)
-          if (mins = zm.mins) && (maxs = zm.maxs)
-            min_ok = (mt = zm.min_trunc) ? mt[zi]? != true : true
-            max_ok = (xt = zm.max_trunc) ? xt[zi]? != true : true
-            min_v = mins[zi]? if min_ok
-            max_v = maxs[zi]? if max_ok
-          end
-        else
-          if (min_col = zm.min_col) && (max_col = zm.max_col)
-            min_ok = (mt = zm.min_trunc) ? (mt.null?(zi) || !mt.raw_value(zi)) : true
-            max_ok = (xt = zm.max_trunc) ? (xt.null?(zi) || !xt.raw_value(zi)) : true
-            min_v = extract_col_elem(min_col, zi) if min_ok && zi < min_col.length && !min_col.null?(zi)
-            max_v = extract_col_elem(max_col, zi) if max_ok && zi < max_col.length && !max_col.null?(zi)
-          end
+        nulls = zm.null_count_at(zi)
+        rows = zm.zone_row_count(zi)
+        if nulls && rows > 0 && nulls >= rows
+          return Arrow::Stats::ColumnStats.reported(type, min: nil, max: nil, null_count: ROWS, nan_count: 0_i64)
         end
 
-        Arrow::Stats::ColumnStats.new(null_count: eff_nc, min: min_v, max: max_v)
+        min = max = nil
+        if zm.is_a?(CachedZoneMap)
+          min = zm.mins.try(&.[zi]?) unless zm.min_trunc.try(&.[zi]?)
+          max = zm.maxs.try(&.[zi]?) unless zm.max_trunc.try(&.[zi]?)
+        else
+          min = zm.min_col.try { |col| Vortex.zone_bound(col, zi, true) } unless truncated?(zm.min_trunc, zi)
+          max = zm.max_col.try { |col| Vortex.zone_bound(col, zi, false) } unless truncated?(zm.max_trunc, zi)
+        end
+        Arrow::Stats::ColumnStats.reported(
+          type,
+          min: min,
+          max: max,
+          null_count: nulls.try(&.clamp(0_u64, 1_u64).to_i64),
+          nan_count: nan_rows(zm, zi),
+        )
       end
 
-      private def extract_col_elem(col : Arrow::ColumnArray, idx : Int32) : PredicateValue
-        case col
-        when Arrow::Int8Array       then col.values_ptr[idx]
-        when Arrow::Int16Array      then col.values_ptr[idx]
-        when Arrow::Int32Array      then col.values_ptr[idx]
-        when Arrow::Int64Array      then col.values_ptr[idx]
-        when Arrow::UInt8Array      then col.values_ptr[idx]
-        when Arrow::UInt16Array     then col.values_ptr[idx]
-        when Arrow::UInt32Array     then col.values_ptr[idx]
-        when Arrow::UInt64Array     then col.values_ptr[idx]
-        when Arrow::Float32Array    then col.values_ptr[idx]
-        when Arrow::Float64Array    then col.values_ptr[idx]
-        when Arrow::Utf8ViewArray   then col.raw_bytes(idx)
-        when Arrow::BinaryViewArray then col.raw_bytes(idx)
-        when Arrow::Decimal128Array then col.values_ptr[idx]
-        when Arrow::BooleanArray    then col.raw_value(idx)
-        else                             nil
-        end
+      # Writers that count NaNs leave a count out where chunks with NaNs straddle zones.
+      private def nan_rows(zm : ColumnZoneMap | CachedZoneMap, zi : Int32) : Int64?
+        counted = zm.is_a?(CachedZoneMap) ? zm.nan_counts : zm.nan_count_col
+        return nil unless counted
+        (zm.nan_count_at(zi) || 1_u64).clamp(0_u64, 1_u64).to_i64
+      end
+
+      private def truncated?(flags : Arrow::BooleanArray?, zi : Int32) : Bool
+        !flags.nil? && zi < flags.length && flags.valid?(zi) && flags.raw_value(zi)
       end
     end
   end

@@ -70,6 +70,8 @@ module Arrow
     ENC_PCO = "vortex.pco"
     # Wire ID for fixed-precision decimal arrays (`Footer.array_specs`).
     ENC_DECIMAL = "vortex.decimal"
+    # Wire ID for decimals stored as a narrower signed integer column (`Footer.array_specs`).
+    ENC_DECIMAL_BYTE_PARTS = "vortex.decimal_byte_parts"
 
     # Compression strategy controlling how `Arrow::Vortex::Codec` and
     # `Arrow::Vortex::Writer` choose encodings for column chunks.
@@ -88,6 +90,54 @@ module Arrow
       Compact = 2
     end
 
+    # :nodoc:
+    # Malformed files trip Crystal's own bounds, overflow and cast checks; report those
+    # as `Arrow::Error` so callers only have to rescue Arrow errors.
+    def self.translate_corruption(&)
+      yield
+    rescue ex
+      raise corrupt(ex)
+    end
+
+    # :nodoc:
+    # The error to raise for `ex`, which is `ex` itself unless malformed input caused it.
+    def self.corrupt(ex : Exception) : Exception
+      case ex
+      when IndexError, OverflowError, ArgumentError, TypeCastError, NilAssertionError, IO::EOFError,
+           ::FlatBuffers::Error, ::Protobuf::Error, Compress::Zlib::Error, Compress::Deflate::Error
+        Error.new("Corrupt Vortex data: #{ex.message}", cause: ex)
+      else
+        ex
+      end
+    end
+
+    # :nodoc:
+    # Bounds the recursive FlatBuffers readers: offsets may alias, so a small buffer can
+    # describe an arbitrarily deep or exponentially large tree.
+    class TreeBudget
+      MAX_DEPTH = 64
+
+      @remaining : Int32
+      @depth = 0
+
+      # Every child reference takes 4 bytes; official writers do alias identical empty leaves.
+      def initialize(bytes : Bytes)
+        @remaining = bytes.size
+      end
+
+      def node(&)
+        raise Error.new("Vortex tree is nested deeper than #{MAX_DEPTH}") if @depth >= MAX_DEPTH
+        raise Error.new("Vortex tree has more nodes than its buffer can hold") if @remaining == 0
+        @remaining -= 1
+        @depth += 1
+        begin
+          yield
+        ensure
+          @depth -= 1
+        end
+      end
+    end
+
     # Registry interning encoding string IDs into compact `UInt16` indices for `Footer.array_specs`.
     #
     # ```
@@ -100,8 +150,11 @@ module Arrow
       getter ids : Array(String)
       @index : Hash(String, UInt16)
 
+      # Whether the compressor may pick `vortex.onpair`, which only Vortex 0.99 and newer read.
+      getter? onpair : Bool
+
       # Creates an `EncodingRegistry`, optionally pre-populated with `initial` encoding IDs.
-      def initialize(initial : Array(String) = [] of String)
+      def initialize(initial : Array(String) = [] of String, @onpair : Bool = false)
         @ids = initial.dup
         @index = Hash(String, UInt16).new
         @ids.each_with_index { |id, i| @index[id] = i.to_u16 }
@@ -197,10 +250,10 @@ module Arrow
       end
 
       # :nodoc:
-      def self.read_fb(t : FB::Table) : ArrayNode
+      def self.read_fb(t : FB::Table, budget : TreeBudget) : ArrayNode
         enc_idx = t.get_u16(0)
         meta = t.get_byte_vector(1) || Bytes.empty
-        children = t.get_table_vector(2).map { |ct| read_fb(ct) }
+        children = budget.node { t.get_table_vector(2).map { |ct| read_fb(ct, budget) } }
         buffers = if info = t.vector_info(3)
                     dpos, len = info
                     Array(UInt16).new(len) { |i| t.read_u16(dpos + i * 2) }
@@ -216,6 +269,12 @@ module Arrow
         new_idx = to_reg.intern(from_reg.resolve(@encoding_idx))
         new_children = @children.empty? ? @children : @children.map(&.remap_encodings(from_reg, to_reg))
         ArrayNode.new(new_idx, @metadata, new_children, @buffers)
+      end
+
+      # :nodoc:
+      # This tree with `delta` added to all buffer indices.
+      def rebase_buffers(delta : Int32) : ArrayNode
+        ArrayNode.new(@encoding_idx, @metadata, @children.map(&.rebase_buffers(delta)), @buffers.map { |i| (i.to_i32 + delta).to_u16 })
       end
     end
 
@@ -352,7 +411,7 @@ module Arrow
 
         arr_tbl = FB::Table.root(fb_slice)
         root_tbl = arr_tbl.get_table(0) || raise Error.new("Vortex Array flatbuffer missing root ArrayNode")
-        root = ArrayNode.read_fb(root_tbl)
+        root = ArrayNode.read_fb(root_tbl, TreeBudget.new(fb_slice))
 
         buffers = [] of Bytes
         if info = arr_tbl.vector_info(1)
@@ -444,6 +503,26 @@ module Arrow
         slice_len : Int32? = nil,
         execution_context : Fiber::ExecutionContext? = nil,
       ) : Arrow::ColumnArray
+        Vortex.translate_corruption do
+          decode_segment_range(segment, dtype, row_count, registry, pool, inline_array_tree, max_rows,
+            preserve_dictionary, fsst_cache_key, start_row, slice_len, execution_context)
+        end
+      end
+
+      private def decode_segment_range(
+        segment : Bytes,
+        dtype : DType,
+        row_count : Int32,
+        registry : EncodingRegistry,
+        pool : Arrow::MemoryPool,
+        inline_array_tree : Bytes?,
+        max_rows : Int32?,
+        preserve_dictionary : Bool,
+        fsst_cache_key : UInt64?,
+        start_row : Int32,
+        slice_len : Int32?,
+        execution_context : Fiber::ExecutionContext?,
+      ) : Arrow::ColumnArray
         root, buffers = ArraySegmentCodec.unpack(segment, inline_array_tree)
         eff_start = start_row
         eff_len = if sl = slice_len
@@ -490,7 +569,7 @@ module Arrow
         end
         if registry.resolve(root.encoding_idx) == ENC_FSST
           node_bufs = root.buffers.map { |bi| buffers[bi.to_i32] }
-          return decode_fsst(root.metadata, root.children, node_bufs, dtype, row_count, registry, buffers, pool, fsst_cache_key: fsst_cache_key, execution_context: execution_context)
+          return check_kind(decode_fsst(root.metadata, root.children, node_bufs, dtype, row_count, registry, buffers, pool, fsst_cache_key: fsst_cache_key, execution_context: execution_context), dtype)
         end
         decode_node(root, dtype, row_count, registry, buffers, pool)
       end
@@ -553,6 +632,7 @@ module Arrow
 
         symbols = node_bufs[0]
         sym_lens_bytes = node_bufs[1]
+        require_bytes(symbols, sym_lens_bytes.size.to_i64 * 8, "FSST symbol")
         fsst_table = Fsst.cached_decode_table(symbols, sym_lens_bytes, fsst_cache_key)
         sym_u64_ptr = fsst_table.sym_u64_ptr
         sym_lens_ptr = fsst_table.sym_lens_ptr
@@ -695,6 +775,8 @@ module Arrow
           ulens.try(&.release)
           coffs.try(&.release)
         end
+      rescue ex
+        raise Vortex.corrupt(ex)
       end
 
       @[AlwaysInline]
@@ -754,6 +836,7 @@ module Arrow
 
         symbols = node_bufs[0]
         sym_lens_bytes = node_bufs[1]
+        require_bytes(symbols, sym_lens_bytes.size.to_i64 * 8, "FSST symbol")
         fsst_table = Fsst.cached_decode_table(symbols, sym_lens_bytes, fsst_cache_key)
         sym_u64_ptr = fsst_table.sym_u64_ptr
         sym_lens_ptr = fsst_table.sym_lens_ptr
@@ -808,6 +891,7 @@ module Arrow
               raise Error.new("Vortex FSST compressed offsets [#{s}, #{e}) out of bounds for size #{comp_size}")
             end
 
+            check_fsst_ratio(e - s, ul)
             dst_ptr = if ul <= 1024
                         stack_scratch.to_unsafe
                       else
@@ -820,6 +904,7 @@ module Arrow
                       end
 
             actual = Fsst.decompress_into_padded(sym_u64_ptr, sym_lens_ptr, comp_ptr + s, e - s, dst_ptr, ul)
+            check_fsst_length(actual, ul)
             if bytes_contains?(dst_ptr, actual, nptr, nlen)
               matches << i.to_u32
               builder.append_bytes(Slice.new(dst_ptr, actual))
@@ -842,6 +927,8 @@ module Arrow
           ulens.try(&.release)
           coffs.try(&.release)
         end
+      rescue ex
+        raise Vortex.corrupt(ex)
       end
 
       # Decodes ONLY the local `row_indices` from a `vortex.flat` segment
@@ -860,6 +947,24 @@ module Arrow
         fsst_cache_key : UInt64? = nil,
       ) : Arrow::ColumnArray
         return build_empty_array(dtype, pool) if row_indices.empty?
+        Vortex.translate_corruption do
+          decode_segment_selection(segment, dtype, row_count, registry, pool, row_indices, sel,
+            inline_array_tree, preserve_dictionary, fsst_cache_key)
+        end
+      end
+
+      private def decode_segment_selection(
+        segment : Bytes,
+        dtype : DType,
+        row_count : Int32,
+        registry : EncodingRegistry,
+        pool : Arrow::MemoryPool,
+        row_indices : Array(UInt32),
+        sel : Arrow::SelectionVector,
+        inline_array_tree : Bytes?,
+        preserve_dictionary : Bool,
+        fsst_cache_key : UInt64?,
+      ) : Arrow::ColumnArray
         root, buffers = ArraySegmentCodec.unpack(segment, inline_array_tree)
         if fast = try_decode_node_rows(
              root,
@@ -930,71 +1035,115 @@ module Arrow
         enc_id = registry.resolve(node.encoding_idx)
         node_bufs = node.buffers.map { |bi| all_buffers[bi.to_i32] }
 
-        case enc_id
-        when ENC_CONSTANT
-          decode_constant(node_bufs, dtype, row_indices.size, pool)
-        when ENC_NULL
-          decode_null(dtype, row_indices.size, pool)
-        when ENC_EXT
-          inner = try_decode_node_rows(node.children[0], dtype.storage_dtype, row_count, row_indices, sel, registry, all_buffers, pool, preserve_dictionary: preserve_dictionary, fsst_cache_key: fsst_cache_key)
-          inner ? rewrap_data_type(inner, dtype.to_data_type) : nil
-        when ENC_SEQUENCE
-          decode_sequence_rows(node.metadata, dtype, row_indices, pool)
-        when ENC_PRIMITIVE
-          if row_indices.size <= (row_count // 2)
-            decode_primitive_rows(node.children, node_bufs, dtype, row_count, row_indices, registry, all_buffers, pool)
-          else
-            nil
-          end
-        when ENC_FL_BITPACKED
-          if row_indices.size <= (row_count // 4) || row_indices.size <= 4096
-            decode_fl_bitpacked_rows(node.metadata, node.children, node_bufs, dtype, row_count, row_indices, registry, all_buffers, pool)
-          else
-            nil
-          end
-        when ENC_FL_FOR
-          if row_indices.size <= (row_count // 4) || row_indices.size <= 4096
-            decode_fl_for_rows(node.metadata, node.children, dtype, row_count, row_indices, sel, registry, all_buffers, pool)
-          else
-            nil
-          end
-        when ENC_ALP
-          if row_indices.size <= (row_count // 4) || row_indices.size <= 4096
-            decode_alp_rows(node.metadata, node.children, dtype, row_count, row_indices, sel, registry, all_buffers, pool)
-          else
-            nil
-          end
-        when ENC_FSST
-          if node_bufs.size >= 3 && row_indices.size <= (row_count // 4)
-            decode_fsst_rows(node.metadata, node.children, node_bufs, dtype, row_count, registry, all_buffers, pool, row_indices, fsst_cache_key: fsst_cache_key)
-          else
-            nil
-          end
-        when ENC_VARBINVIEW
-          if row_indices.size <= (row_count // 2)
-            decode_varbinview_rows(node.children, node_bufs, dtype, row_count, registry, all_buffers, pool, row_indices)
-          else
-            nil
-          end
-        when ENC_DICT
-          if sel && node.children.size >= 2 && (row_indices.size <= (row_count // 4) || (preserve_dictionary && dtype.storage_dtype.tag.utf8?))
-            decode_dict_rows(
-              node.metadata,
-              node.children,
-              dtype,
-              row_count,
-              registry,
-              all_buffers,
-              pool,
-              row_indices,
-              sel,
-              preserve_dictionary: preserve_dictionary,
-            )
-          else
-            nil
-          end
-        else
-          nil
+        arr = case enc_id
+              when ENC_CONSTANT
+                decode_constant(node_bufs, dtype, row_indices.size, pool)
+              when ENC_NULL
+                decode_null(dtype, row_indices.size, pool)
+              when ENC_EXT
+                inner = try_decode_node_rows(node.children[0], dtype.storage_dtype, row_count, row_indices, sel, registry, all_buffers, pool, preserve_dictionary: preserve_dictionary, fsst_cache_key: fsst_cache_key)
+                inner ? rewrap_data_type(inner, dtype.to_data_type) : nil
+              when ENC_SEQUENCE
+                decode_sequence_rows(node.metadata, dtype, row_indices, pool)
+              when ENC_SPARSE
+                decode_sparse(node.metadata, node.children, node_bufs, dtype, row_count, registry, all_buffers, pool, picks: row_indices)
+              when ENC_PRIMITIVE
+                if row_indices.size <= (row_count // 2)
+                  decode_primitive_rows(node.children, node_bufs, dtype, row_count, row_indices, registry, all_buffers, pool)
+                else
+                  nil
+                end
+              when ENC_FL_BITPACKED
+                if row_indices.size <= (row_count // 4) || row_indices.size <= 4096
+                  decode_fl_bitpacked_rows(node.metadata, node.children, node_bufs, dtype, row_count, row_indices, registry, all_buffers, pool)
+                else
+                  nil
+                end
+              when ENC_FL_FOR
+                if row_indices.size <= (row_count // 4) || row_indices.size <= 4096
+                  decode_fl_for_rows(node.metadata, node.children, dtype, row_count, row_indices, sel, registry, all_buffers, pool)
+                else
+                  nil
+                end
+              when ENC_ALP
+                if row_indices.size <= (row_count // 4) || row_indices.size <= 4096
+                  decode_alp_rows(node.metadata, node.children, dtype, row_count, row_indices, sel, registry, all_buffers, pool)
+                else
+                  nil
+                end
+              when ENC_FSST
+                if node_bufs.size >= 3 && row_indices.size <= (row_count // 4)
+                  decode_fsst_rows(node.metadata, node.children, node_bufs, dtype, row_count, registry, all_buffers, pool, row_indices, fsst_cache_key: fsst_cache_key)
+                else
+                  nil
+                end
+              when ENC_ONPAIR
+                if row_indices.size <= (row_count // 4)
+                  decode_onpair(node.metadata, node.children, node_bufs, dtype, row_count, Source.new(registry, all_buffers, pool), picks: row_indices)
+                else
+                  nil
+                end
+              when ENC_VARBINVIEW
+                if row_indices.size <= (row_count // 2)
+                  decode_varbinview_rows(node.children, node_bufs, dtype, row_count, registry, all_buffers, pool, row_indices)
+                else
+                  nil
+                end
+              when ENC_DICT
+                if sel && node.children.size >= 2 && (row_indices.size <= (row_count // 4) || (preserve_dictionary && dtype.storage_dtype.tag.utf8?))
+                  decode_dict_rows(
+                    node.metadata,
+                    node.children,
+                    dtype,
+                    row_count,
+                    registry,
+                    all_buffers,
+                    pool,
+                    row_indices,
+                    sel,
+                    preserve_dictionary: preserve_dictionary,
+                  )
+                else
+                  nil
+                end
+              when ENC_DATETIMEPARTS
+                if sel && row_indices.size <= (row_count // 4)
+                  decode_datetimeparts(node.metadata, node.children, dtype, row_count, registry, all_buffers, pool, row_indices, sel)
+                else
+                  nil
+                end
+              when ENC_ALPRD
+                if sel && row_indices.size <= (row_count // 4)
+                  decode_alprd(node.metadata, node.children, dtype, row_count, registry, all_buffers, pool, row_indices, sel)
+                else
+                  nil
+                end
+              else
+                nil
+              end
+        arr.try { |a| check_kind(a, dtype) }
+      end
+
+      # Decodes only `row_indices` of a child when given, otherwise all `len` rows.
+      private def decode_child_rows(
+        node : ArrayNode,
+        dtype : DType,
+        len : Int32,
+        registry : EncodingRegistry,
+        all_buffers : Array(Bytes),
+        pool : Arrow::MemoryPool,
+        row_indices : Array(UInt32)?,
+        sel : Arrow::SelectionVector?,
+      ) : Arrow::ColumnArray
+        return decode_node(node, dtype, len, registry, all_buffers, pool) unless row_indices && sel
+        if picked = try_decode_node_rows(node, dtype, len, row_indices, sel, registry, all_buffers, pool)
+          return picked
+        end
+        full = decode_node(node, dtype, len, registry, all_buffers, pool)
+        begin
+          Arrow::Kernels.take(full, sel, pool)
+        ensure
+          full.release
         end
       end
 
@@ -1018,35 +1167,38 @@ module Arrow
         enc_id = registry.resolve(node.encoding_idx)
         node_bufs = node.buffers.map { |bi| all_buffers[bi.to_i32] }
 
-        case enc_id
-        when ENC_CONSTANT
-          decode_constant(node_bufs, dtype, slice_len, pool)
-        when ENC_NULL
-          decode_null(dtype, slice_len, pool)
-        when ENC_EXT
-          inner = try_decode_node_slice(node.children[0], dtype.storage_dtype, row_count, start_row, slice_len, registry, all_buffers, pool, preserve_dictionary: preserve_dictionary, fsst_cache_key: fsst_cache_key, execution_context: execution_context)
-          inner ? rewrap_data_type(inner, dtype.to_data_type) : nil
-        when ENC_SEQUENCE
-          decode_sequence_slice(node.metadata, dtype, start_row, slice_len, pool)
-        when ENC_PRIMITIVE
-          decode_primitive_slice(node.children, node_bufs, dtype, row_count, start_row, slice_len, registry, all_buffers, pool)
-        when ENC_VARBINVIEW
-          decode_varbinview(node.children, node_bufs, dtype, row_count, registry, all_buffers, pool, start_row: start_row, slice_len: slice_len)
-        when ENC_FSST
-          decode_fsst(node.metadata, node.children, node_bufs, dtype, row_count, registry, all_buffers, pool, start_row: start_row, slice_len: slice_len, fsst_cache_key: fsst_cache_key, execution_context: execution_context)
-        when ENC_FL_BITPACKED
-          decode_fl_bitpacked_slice(node.metadata, node.children, node_bufs, dtype, row_count, start_row, slice_len, registry, all_buffers, pool)
-        when ENC_FL_FOR
-          decode_fl_for_slice(node.metadata, node.children, dtype, row_count, start_row, slice_len, registry, all_buffers, pool)
-        when ENC_ALP
-          decode_alp_slice(node.metadata, node.children, dtype, row_count, start_row, slice_len, registry, all_buffers, pool)
-        when ENC_FL_DELTA
-          decode_fl_delta_slice(node.metadata, node.children, dtype, row_count, start_row, slice_len, registry, all_buffers, pool)
-        when ENC_DICT
-          decode_dict(node.metadata, node.children, dtype, row_count, registry, all_buffers, pool, start_row: start_row, slice_len: slice_len, preserve_dictionary: preserve_dictionary)
-        else
-          nil
-        end
+        arr = case enc_id
+              when ENC_CONSTANT
+                decode_constant(node_bufs, dtype, slice_len, pool)
+              when ENC_NULL
+                decode_null(dtype, slice_len, pool)
+              when ENC_EXT
+                inner = try_decode_node_slice(node.children[0], dtype.storage_dtype, row_count, start_row, slice_len, registry, all_buffers, pool, preserve_dictionary: preserve_dictionary, fsst_cache_key: fsst_cache_key, execution_context: execution_context)
+                inner ? rewrap_data_type(inner, dtype.to_data_type) : nil
+              when ENC_SEQUENCE
+                decode_sequence_slice(node.metadata, dtype, start_row, slice_len, pool)
+              when ENC_PRIMITIVE
+                decode_primitive_slice(node.children, node_bufs, dtype, row_count, start_row, slice_len, registry, all_buffers, pool)
+              when ENC_VARBINVIEW
+                decode_varbinview(node.children, node_bufs, dtype, row_count, registry, all_buffers, pool, start_row: start_row, slice_len: slice_len)
+              when ENC_FSST
+                decode_fsst(node.metadata, node.children, node_bufs, dtype, row_count, registry, all_buffers, pool, start_row: start_row, slice_len: slice_len, fsst_cache_key: fsst_cache_key, execution_context: execution_context)
+              when ENC_ONPAIR
+                decode_onpair(node.metadata, node.children, node_bufs, dtype, row_count, Source.new(registry, all_buffers, pool), start: start_row, count: slice_len)
+              when ENC_FL_BITPACKED
+                decode_fl_bitpacked_slice(node.metadata, node.children, node_bufs, dtype, row_count, start_row, slice_len, registry, all_buffers, pool)
+              when ENC_FL_FOR
+                decode_fl_for_slice(node.metadata, node.children, dtype, row_count, start_row, slice_len, registry, all_buffers, pool)
+              when ENC_ALP
+                decode_alp_slice(node.metadata, node.children, dtype, row_count, start_row, slice_len, registry, all_buffers, pool)
+              when ENC_FL_DELTA
+                decode_fl_delta_slice(node.metadata, node.children, dtype, row_count, start_row, slice_len, registry, all_buffers, pool)
+              when ENC_DICT
+                decode_dict(node.metadata, node.children, dtype, row_count, registry, all_buffers, pool, start_row: start_row, slice_len: slice_len, preserve_dictionary: preserve_dictionary)
+              else
+                nil
+              end
+        arr.try { |a| check_kind(a, dtype) }
       end
 
       # =======================================================================
@@ -1062,19 +1214,51 @@ module Arrow
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         execution_context : Fiber::ExecutionContext? = nil,
         allow_owned_buffers : Bool = false,
+        mask : Arrow::ValidityBitmap? = nil,
       ) : ArrayNode
+        # A column that cannot have nulls has none in the file, not even in rows that `mask`,
+        # the validity of its parents, hides.
+        if !dtype.nullable? && !dtype.storage_dtype.tag.union? && nulls?(col)
+          plain = without_nulls(col, dtype, mask, pool)
+          begin
+            return encode_node(plain, dtype, registry, buffers, strategy, depth, pool, execution_context, mask: mask)
+          ensure
+            plain.release
+          end
+        end
         len = col.length
 
         # Extension types wrap storage in `vortex.ext`
         if dtype.tag.extension?
           storage_dt = dtype.storage_dtype
-          inner = encode_node(col, storage_dt, registry, buffers, strategy, depth, pool, execution_context, allow_owned_buffers: allow_owned_buffers)
+          if dtype.uuid? && col.is_a?(Arrow::FixedSizeBinaryArray)
+            inner = encode_uuids(col, storage_dt, registry, buffers)
+          else
+            inner = encode_node(col, storage_dt, registry, buffers, strategy, depth, pool, execution_context, allow_owned_buffers: allow_owned_buffers, mask: mask)
+          end
           return ArrayNode.new(registry.intern(ENC_EXT), children: [inner])
         end
 
         # ConstantArray fast path
         if col.is_a?(Arrow::ConstantArray)
-          return encode_constant_scalar(extract_scalar(col.value, 0, dtype), registry, buffers)
+          if scalar = extract_scalar(col.value, 0, dtype)
+            return encode_constant_scalar(scalar, registry, buffers)
+          end
+          repeated = Arrow::Kernels.materialize_constant(col, pool)
+          begin
+            return encode_node(repeated, dtype, registry, buffers, strategy, depth, pool, execution_context, mask: mask)
+          ensure
+            repeated.release
+          end
+        end
+
+        # Arrays that Vortex, or this strategy, has no counterpart for are rewritten first.
+        if rewritten = rewrite_layout(col, strategy, pool)
+          begin
+            return encode_node(rewritten, dtype, registry, buffers, strategy, depth, pool, execution_context, mask: mask)
+          ensure
+            rewritten.release
+          end
         end
 
         # Pre-encoded DictionaryArray -> native `vortex.dict`
@@ -1092,7 +1276,11 @@ module Arrow
           begin
             codes_dt = DType.primitive(PType::U32, nullable: !codes_val.nil?)
             codes_node = encode_dict_codes_u32(codes_col, col.values.length, codes_dt, registry, buffers, strategy, pool)
-            vals_node = encode_node(col.values, dtype, registry, buffers, strategy, depth + 1, pool)
+            vals_node = encode_masked(col.values, dtype, registry, buffers, strategy, depth + 1, pool) do
+              used = Array(Bool).new(col.values.length, false)
+              len.times { |i| used[codes_ptr[i]] = true if col.valid?(i) }
+              Arrow::ValidityBitmap.from_bools(used, pool: pool)
+            end
             mw = Proto::Writer.new
             mw.write_u32(1, col.values.length.to_u32)
             mw.write_u32(2, PType::U32.value.to_u32)
@@ -1103,6 +1291,10 @@ module Arrow
           end
         end
 
+        if col.is_a?(Arrow::NullColumnArray)
+          return ArrayNode.new(registry.intern(ENC_NULL))
+        end
+
         # 1. Constant / All-null check
         if !strategy.canonical? && len > 0
           if node = try_encode_constant(col, dtype, registry, buffers)
@@ -1110,12 +1302,26 @@ module Arrow
           end
         end
 
+        return encode_small_decimal(col, dtype, registry, buffers, strategy, depth, pool) if dtype.tag.decimal? && col.is_a?(Arrow::Int32Array | Arrow::Int64Array)
+
         # 2. Dispatch by column class
         case col
         when Arrow::ListArray
-          encode_list(col, dtype, registry, buffers, strategy, depth, pool)
+          encode_list(col, dtype, registry, buffers, strategy, depth, pool, mask)
         when Arrow::StructArray
-          encode_struct(col, dtype, registry, buffers, strategy, depth, pool)
+          encode_struct(col, dtype, registry, buffers, strategy, depth, pool, mask)
+        when Arrow::MapArray
+          encode_map(col, dtype, registry, buffers, strategy, depth, pool, mask)
+        when Arrow::FixedSizeListArray
+          encode_fixed_size_list(col, dtype, registry, buffers, strategy, depth, pool, mask)
+        when Arrow::ListViewArray
+          encode_list_view(col, dtype, registry, buffers, strategy, depth, pool)
+        when Arrow::UnionArray
+          encode_union(col, dtype, registry, buffers, strategy, depth, pool, mask)
+        when Arrow::RunEndEncodedArray
+          encode_run_ends(col, dtype, registry, buffers, strategy, depth, pool)
+        when Arrow::FixedSizeBinaryArray
+          encode_fixed_size_binary(col, registry, buffers)
         when Arrow::BooleanArray
           if !strategy.canonical? && depth < MAX_CASCADE_DEPTH && len >= 16 && col.null_count == 0
             if node = try_encode_runend_bool(col, dtype, registry, buffers, strategy, depth, pool)
@@ -1144,30 +1350,58 @@ module Arrow
         when Arrow::BinaryViewArray
           encode_varbinview(col, registry, buffers)
         when Arrow::Decimal128Array
-          encode_decimal128(col, registry, buffers)
+          encode_decimal(col, 4_u8, registry, buffers)
+        when Arrow::Int256Array
+          encode_decimal(col, 5_u8, registry, buffers)
+        when Arrow::Float16Array
+          or_pco(col, PType::F16, registry, buffers, strategy) do
+            encode_primitive(col, Arrow::Float16, PType::F16, registry, buffers)
+          end
         when Arrow::Int8Array
-          encode_int_cascade(col, Int8, UInt8, PType::I8, dtype, registry, buffers, strategy, depth, pool)
+          or_pco(col, PType::I8, registry, buffers, strategy) do
+            encode_int_cascade(col, Int8, UInt8, PType::I8, dtype, registry, buffers, strategy, depth, pool)
+          end
         when Arrow::Int16Array
-          encode_int_cascade(col, Int16, UInt16, PType::I16, dtype, registry, buffers, strategy, depth, pool)
+          or_pco(col, PType::I16, registry, buffers, strategy) do
+            encode_int_cascade(col, Int16, UInt16, PType::I16, dtype, registry, buffers, strategy, depth, pool)
+          end
         when Arrow::Int32Array
-          encode_int_cascade(col, Int32, UInt32, PType::I32, dtype, registry, buffers, strategy, depth, pool)
+          or_pco(col, PType::I32, registry, buffers, strategy) do
+            encode_int_cascade(col, Int32, UInt32, PType::I32, dtype, registry, buffers, strategy, depth, pool)
+          end
         when Arrow::Int64Array
-          encode_int_cascade(col, Int64, UInt64, PType::I64, dtype, registry, buffers, strategy, depth, pool)
+          or_pco(col, PType::I64, registry, buffers, strategy) do
+            encode_int_cascade(col, Int64, UInt64, PType::I64, dtype, registry, buffers, strategy, depth, pool)
+          end
         when Arrow::UInt8Array
-          encode_int_cascade(col, UInt8, UInt8, PType::U8, dtype, registry, buffers, strategy, depth, pool)
+          or_pco(col, PType::U8, registry, buffers, strategy) do
+            encode_int_cascade(col, UInt8, UInt8, PType::U8, dtype, registry, buffers, strategy, depth, pool)
+          end
         when Arrow::UInt16Array
-          encode_int_cascade(col, UInt16, UInt16, PType::U16, dtype, registry, buffers, strategy, depth, pool)
+          or_pco(col, PType::U16, registry, buffers, strategy) do
+            encode_int_cascade(col, UInt16, UInt16, PType::U16, dtype, registry, buffers, strategy, depth, pool)
+          end
         when Arrow::UInt32Array
-          encode_int_cascade(col, UInt32, UInt32, PType::U32, dtype, registry, buffers, strategy, depth, pool)
+          or_pco(col, PType::U32, registry, buffers, strategy) do
+            encode_int_cascade(col, UInt32, UInt32, PType::U32, dtype, registry, buffers, strategy, depth, pool)
+          end
         when Arrow::UInt64Array
-          encode_int_cascade(col, UInt64, UInt64, PType::U64, dtype, registry, buffers, strategy, depth, pool)
+          or_pco(col, PType::U64, registry, buffers, strategy) do
+            encode_int_cascade(col, UInt64, UInt64, PType::U64, dtype, registry, buffers, strategy, depth, pool)
+          end
         when Arrow::Float32Array
-          encode_float_cascade(col, Float32, PType::F32, dtype, registry, buffers, strategy, depth, pool)
+          or_pco(col, PType::F32, registry, buffers, strategy) do
+            encode_float_cascade(col, Float32, PType::F32, dtype, registry, buffers, strategy, depth, pool)
+          end
         when Arrow::Float64Array
-          encode_float_cascade(col, Float64, PType::F64, dtype, registry, buffers, strategy, depth, pool)
+          or_pco(col, PType::F64, registry, buffers, strategy) do
+            encode_float_cascade(col, Float64, PType::F64, dtype, registry, buffers, strategy, depth, pool)
+          end
         else
           raise UnsupportedError.new("Vortex encoder does not support #{col.class}")
         end
+      ensure
+        Arrow.keep_alive(codes_buf)
       end
 
       # Encodes dictionary `UInt32` codes directly via FastLanes bitpacking (never
@@ -1208,7 +1442,7 @@ module Arrow
           nbuf = Arrow::AlignedBuffer.allocate(len.to_i64, pool: pool, zero: false)
           nptr = nbuf.as_ptr(UInt8)
           len.times { |i| nptr[i] = src_ptr[i].to_u8! }
-          ncol = Arrow::UInt8Array.new(nbuf, len, codes_val)
+          ncol = Arrow::UInt8Array.new(nbuf, len, codes_val.try(&.retain))
           begin
             ndt = DType.primitive(PType::U8, nullable: has_nulls)
             node = if !strategy.canonical? && len > 0
@@ -1225,7 +1459,7 @@ module Arrow
           nbuf = Arrow::AlignedBuffer.allocate(len.to_i64 * 2_i64, pool: pool, zero: false)
           nptr = nbuf.as_ptr(UInt16)
           len.times { |i| nptr[i] = src_ptr[i].to_u16! }
-          ncol = Arrow::UInt16Array.new(nbuf, len, codes_val)
+          ncol = Arrow::UInt16Array.new(nbuf, len, codes_val.try(&.retain))
           begin
             ndt = DType.primitive(PType::U16, nullable: has_nulls)
             node = if !strategy.canonical? && len > 0
@@ -1239,7 +1473,7 @@ module Arrow
             ncol.release
           end
         else
-          ncol = Arrow::UInt32Array.new(codes_buf.retain, len, codes_val)
+          ncol = Arrow::UInt32Array.new(codes_buf.retain, len, codes_val.try(&.retain))
           begin
             ndt = DType.primitive(PType::U32, nullable: has_nulls)
             node = encode_dict_codes_u32(ncol, unique_count, ndt, registry, buffers, strategy, pool)
@@ -1248,6 +1482,8 @@ module Arrow
             ncol.release
           end
         end
+      ensure
+        Arrow.keep_alive(codes_buf)
       end
 
       private def encode_validity_child(
@@ -1280,11 +1516,16 @@ module Arrow
         buffers : Array(BufferEntry),
       ) : ArrayNode?
         len = col.length
-        return nil if len < 2
+        # The nulls of a union are those of its children, and there may be several of them.
+        return nil if len < 2 || dtype.tag.union?
         if col.null_count == len
           return encode_constant_scalar(VortexScalar.null, registry, buffers)
         end
         return nil if col.null_count > 0
+        if dtype.tag.decimal? && col.is_a?(Arrow::Int32Array | Arrow::Int64Array)
+          same = col.is_a?(Arrow::Int32Array) ? all_same_prim?(col) : all_same_prim?(col.as(Arrow::Int64Array))
+          return same ? extract_scalar(col, 0, dtype).try { |sc| encode_constant_scalar(sc, registry, buffers) } : nil
+        end
 
         case col
         when Arrow::BooleanArray
@@ -1305,6 +1546,14 @@ module Arrow
           first = ptr[0]
           (1...len).each { |i| return nil if ptr[i] != first }
           encode_constant_scalar(VortexScalar.from_bytes(encode_i128_le(first)), registry, buffers)
+        when Arrow::Int256Array
+          all_same_prim?(col) ? encode_constant_scalar(VortexScalar.from_bytes(encode_i256_le(col.values_ptr[0])), registry, buffers) : nil
+        when Arrow::Float16Array
+          all_same_prim?(col) ? extract_scalar(col, 0, dtype).try { |sc| encode_constant_scalar(sc, registry, buffers) } : nil
+        when Arrow::FixedSizeBinaryArray
+          first = col.raw_bytes(0)
+          (1...len).each { |i| return nil if col.raw_bytes(i) != first }
+          encode_constant_scalar(VortexScalar.from_bytes(copy_slice(first)), registry, buffers)
         when Arrow::Int8Array    then all_same_prim?(col) ? encode_constant_scalar(VortexScalar.from_i64(col.values_ptr[0].to_i64), registry, buffers) : nil
         when Arrow::Int16Array   then all_same_prim?(col) ? encode_constant_scalar(VortexScalar.from_i64(col.values_ptr[0].to_i64), registry, buffers) : nil
         when Arrow::Int32Array   then all_same_prim?(col) ? encode_constant_scalar(VortexScalar.from_i64(col.values_ptr[0].to_i64), registry, buffers) : nil
@@ -1317,16 +1566,20 @@ module Arrow
         when Arrow::Float64Array then all_same_prim?(col) ? encode_constant_scalar(VortexScalar.from_f64(col.values_ptr[0]), registry, buffers) : nil
         else                          nil
         end
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def all_same_prim?(col : Arrow::PrimitiveArray(T)) : Bool forall T
         ptr = col.values_ptr
         first = ptr[0]
-        if first.is_a?(Float32) || first.is_a?(Float64)
+        if first.is_a?(Float32) || first.is_a?(Float64) || first.is_a?(Arrow::Float16)
           return false if first.nan?
         end
         (1...col.length).each { |i| return false unless bits_eq?(ptr[i], first) }
         true
+      ensure
+        Arrow.keep_alive(col)
       end
 
       # Detects exact non-overflowing arithmetic progressions `base + i * mult`
@@ -1391,6 +1644,8 @@ module Arrow
           mw.write_bytes(2, VortexScalar.from_u64(step).to_proto)
           ArrayNode.new(registry.intern(ENC_SEQUENCE), mw.to_slice)
         {% end %}
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def encode_int_cascade(
@@ -1453,6 +1708,8 @@ module Arrow
           end
         end
         encode_primitive(col, t, ptype, registry, buffers)
+      ensure
+        Arrow.keep_alive(col)
       end
 
       @[AlwaysInline]
@@ -1481,6 +1738,8 @@ module Arrow
           mx_n = v if mx_n.nil? || v > mx_n
         end
         {mn_n, mx_n}
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def encode_float_cascade(
@@ -1520,6 +1779,86 @@ module Arrow
           end
         end
         encode_primitive(col, t, ptype, registry, buffers)
+      end
+
+      # Under the Compact strategy, replaces the node the block encodes by `vortex.pco` if that
+      # is at least 5% smaller. Anything less is not worth the slower decoding.
+      private def or_pco(
+        col : Arrow::PrimitiveArray(T),
+        ptype : PType,
+        registry : EncodingRegistry,
+        buffers : Array(BufferEntry),
+        strategy : CompressionStrategy,
+        & : -> ArrayNode
+      ) : ArrayNode forall T
+        start = buffers.size
+        node = yield
+        return node unless strategy.compact? && sizeof(T) >= 2 && col.length >= 64
+        limit = encoded_size(buffers, start) * 95 // 100
+        return node if limit < 64
+
+        chunks = pco_chunks(col, ptype)
+        return node if chunks.sum(0_i64, &.size) + (col.null_count > 0 ? col.length // 8 : 0) >= limit
+        drop_buffers(buffers, start)
+        encode_pco(col, chunks, registry, buffers)
+      end
+
+      # Compresses the valid values of `col`.
+      private def pco_chunks(col : Arrow::PrimitiveArray(T), ptype : PType) : Array(PcoCodec::EncodedChunk) forall T
+        values = col.values_ptr
+        count = col.length
+        if col.null_count > 0
+          count -= col.null_count
+          valid = Slice(T).new(count, T.zero)
+          at = 0
+          col.length.times do |i|
+            next if col.null?(i)
+            valid[at] = values[i]
+            at += 1
+          end
+          values = valid.to_unsafe
+        end
+        PcoCodec.compress(ptype, values.as(Pointer(UInt8)), count)
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      # Encodes `col` as `vortex.pco`, which stores no nulls.
+      def encode_pco(
+        col : Arrow::PrimitiveArray(T),
+        ptype : PType,
+        registry : EncodingRegistry,
+        buffers : Array(BufferEntry),
+      ) : ArrayNode forall T
+        encode_pco(col, pco_chunks(col, ptype), registry, buffers)
+      end
+
+      private def encode_pco(
+        col : Arrow::ColumnArray,
+        chunks : Array(PcoCodec::EncodedChunk),
+        registry : EncodingRegistry,
+        buffers : Array(BufferEntry),
+      ) : ArrayNode
+        meta = Proto::Writer.new
+        meta.write_bytes(1, PcoCodec::HEADER)
+        chunks.each do |chunk|
+          info = Proto::Writer.new
+          chunk.pages.each do |count, _|
+            page = Proto::Writer.new
+            page.write_u32(1, count.to_u32)
+            info.write_bytes(1, page.to_slice)
+          end
+          meta.write_bytes(2, info.to_slice)
+        end
+        indices = chunks.map { |chunk| add_buffer(buffers, chunk.meta, 0_u8) }
+        chunks.each do |chunk|
+          chunk.pages.each { |_, body| indices << add_buffer(buffers, body, 0_u8) }
+        end
+        children = [] of ArrayNode
+        if validity = encode_validity_child(col, registry, buffers)
+          children << validity
+        end
+        ArrayNode.new(registry.intern(ENC_PCO), meta.to_slice, children: children, buffers: indices)
       end
 
       # Spec-compliant `fastlanes.for` wrapping `fastlanes.bitpacked` (exact FastLanes 1024-elem layout!).
@@ -1613,6 +1952,8 @@ module Arrow
 
         ref_scalar = ptype.signed_int? ? VortexScalar.from_i64(min_v.to_i64) : VortexScalar.from_u64(min_v.to_u64)
         ArrayNode.new(registry.intern(ENC_FL_FOR), ref_scalar.to_proto, children: [bp_node])
+      ensure
+        Arrow.keep_alive(col)
       end
 
       # Public direct encoder for `fastlanes.delta` (1024-element transposed delta chunks).
@@ -1741,6 +2082,43 @@ module Arrow
           bases_col.release
           deltas_col.release
         end
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      # Vortex 0.78 moved the validity of `fastlanes.delta` out of the deltas child, so a
+      # nullable delta array is only readable by one side of that change. `vortex.masked`
+      # over a dense delta array is understood by both.
+      private def encode_masked_fl_delta(
+        col : Arrow::PrimitiveArray(T),
+        t : T.class,
+        ut : UT.class,
+        ptype : PType,
+        dtype : DType,
+        registry : EncodingRegistry,
+        buffers : Array(BufferEntry),
+        strategy : CompressionStrategy,
+        depth : Int32,
+        pool : Arrow::MemoryPool,
+      ) : ArrayNode forall T, UT
+        ptr = col.values_ptr
+        last = ptr[(0...col.length).find! { |i| col.valid?(i) }]
+        filled = fill_buffer(T, col.length, pool) do |dst|
+          col.length.times do |i|
+            last = ptr[i] if col.valid?(i)
+            dst[i] = last
+          end
+        end
+        dense = Arrow::PrimitiveArray(T).new(filled, col.length, nil, col.data_type)
+        begin
+          delta = encode_fl_delta(dense, t, ut, ptype, dtype.with_nullability(false), registry, buffers, strategy, depth, pool)
+        ensure
+          dense.release
+        end
+        validity = encode_validity_child(col, registry, buffers).not_nil!
+        ArrayNode.new(registry.intern(ENC_MASKED), children: [delta, validity])
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def try_encode_fl_delta(
@@ -1809,7 +2187,11 @@ module Arrow
         return nil if for_bw < 12 || delta_bw + 4 > for_bw
 
         saved_bufs = buffers.size
-        node = encode_fl_delta(col, t, ut, ptype, dtype, registry, buffers, strategy, depth, pool)
+        node = if col.null_count > 0
+                 encode_masked_fl_delta(col, t, ut, ptype, dtype, registry, buffers, strategy, depth, pool)
+               else
+                 encode_fl_delta(col, t, ut, ptype, dtype, registry, buffers, strategy, depth, pool)
+               end
         encoded_bytes = 0
         (saved_bufs...buffers.size).each { |bi| encoded_bytes += buffers[bi].data.size }
         raw_bytes = len * sizeof(T)
@@ -1818,6 +2200,8 @@ module Arrow
           return nil
         end
         node
+      ensure
+        Arrow.keep_alive(col)
       end
 
       # Public direct encoder for `fastlanes.rle` (1024-element chunked RLE).
@@ -1890,26 +2274,21 @@ module Arrow
           end
         end
 
-        padded_val = if cv = col.validity
-                       words = Arrow::ValidityBitmap.words_for_bits(padded_len)
-                       vbuf = Arrow::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
-                       vptr = vbuf.data_ptr
-                       padded_len.times do |i|
-                         if i >= len || cv.valid?(i)
-                           vptr[i >> 3] |= (1_u8 << (i & 7))
-                         end
-                       end
-                       Arrow::ValidityBitmap.new(vbuf, 0, padded_len)
-                     else
-                       nil
-                     end
-
-        vals_col = Arrow::PrimitiveArray(T).from_values(vals_arr, pool: pool, data_type: col.data_type)
-        idx_buf = Arrow::AlignedBuffer.allocate(padded_len * sizeof(UInt16), pool: pool, zero: false)
-        indices_arr.to_unsafe.copy_to(idx_buf.as_ptr(UInt16), padded_len)
-        idx_col = Arrow::UInt16Array.new(idx_buf, padded_len, padded_val, Arrow::DataType.uint16)
-        off_col = Arrow::UInt32Array.from_values(offsets_arr, pool: pool)
-        begin
+        with_children do |owned|
+          owned << (vals_col = Arrow::PrimitiveArray(T).from_values(vals_arr, pool: pool, data_type: col.data_type))
+          owned << (off_col = Arrow::UInt32Array.from_values(offsets_arr, pool: pool))
+          idx_col = Arrow::Handles.collect do |handles|
+            idx_buf = handles.add(fill_buffer(UInt16, padded_len, pool) { |dst| indices_arr.to_unsafe.copy_to(dst, padded_len) })
+            padded_val = col.validity.try do |cv|
+              words = Arrow::ValidityBitmap.words_for_bits(padded_len)
+              vbuf = fill_buffer(UInt8, words * 8, pool, zero: true) do |vptr|
+                padded_len.times { |i| vptr[i >> 3] |= (1_u8 << (i & 7)) if i >= len || cv.valid?(i) }
+              end
+              Arrow::ValidityBitmap.new(handles.add(vbuf), 0, padded_len)
+            end
+            Arrow::UInt16Array.new(idx_buf, padded_len, padded_val, Arrow::DataType.uint16)
+          end
+          owned << idx_col
           v_node = encode_node(vals_col, dtype.with_nullability(false), registry, buffers, strategy, depth + 1, pool)
           # Official Vortex `fastlanes.rle` carries nullability/validity on child 1 (`indices`),
           # with exactly 3 children `[values, indices, values_idx_offsets]`.
@@ -1930,11 +2309,9 @@ module Arrow
           mw.write_u64(4, num_chunks.to_u64)
           mw.write_u32(5, PType::U32.value.to_u32)
           ArrayNode.new(registry.intern(ENC_FL_RLE), mw.to_slice, children: children)
-        ensure
-          vals_col.release
-          idx_col.release
-          off_col.release
         end
+      ensure
+        Arrow.keep_alive(col, indices_arr)
       end
 
       private def try_encode_fl_rle(
@@ -1979,6 +2356,8 @@ module Arrow
           return nil
         end
         node
+      ensure
+        Arrow.keep_alive(col)
       end
 
       # Public direct encoder for `vortex.alp` (decimal-scaled float compression + exception patches).
@@ -2132,6 +2511,8 @@ module Arrow
           ul_col.release
           co_col.release
         end
+      ensure
+        Arrow.keep_alive(comp_buf)
       end
 
       private def try_encode_fsst_utf8(
@@ -2162,16 +2543,39 @@ module Arrow
         raw_vbv_bytes = len.to_i64 * 16_i64 + raw_str_bytes
         saved_bufs = buffers.size
         node = encode_fsst(col, dtype, registry, buffers, strategy, depth, pool, execution_context, allow_owned_buffers: allow_owned_buffers)
-        encoded_bytes = 0_i64
-        (saved_bufs...buffers.size).each { |bi| encoded_bytes += buffers[bi].data.size.to_i64 }
+        encoded_bytes = encoded_size(buffers, saved_bufs)
+        if registry.onpair? && raw_str_bytes <= MAX_ONPAIR_TEXT
+          onpair_from = buffers.size
+          onpair = encode_onpair(col, registry, buffers, strategy, depth, pool)
+          onpair_bytes = encoded_size(buffers, onpair_from)
+          if onpair_bytes < encoded_bytes
+            # Buffer ids of the kept node count from the start of the array it leaves.
+            node = onpair.rebase_buffers(saved_bufs - onpair_from)
+            encoded_bytes = onpair_bytes
+            (saved_bufs...onpair_from).each { |bi| buffers[bi].release }
+            buffers.delete_at(saved_bufs, onpair_from - saved_bufs)
+          else
+            drop_buffers(buffers, onpair_from)
+          end
+        end
 
         threshold = strategy.compact? ? (raw_vbv_bytes * 90 // 100) : (raw_vbv_bytes * 80 // 100)
         if encoded_bytes >= threshold
-          (saved_bufs...buffers.size).each { |bi| buffers[bi].release }
-          buffers.truncate(0, saved_bufs)
+          drop_buffers(buffers, saved_bufs)
           return nil
         end
         node
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      private def encoded_size(buffers : Array(BufferEntry), from : Int32) : Int64
+        (from...buffers.size).sum(0_i64) { |bi| buffers[bi].data.size.to_i64 }
+      end
+
+      private def drop_buffers(buffers : Array(BufferEntry), from : Int32) : Nil
+        (from...buffers.size).each { |bi| buffers[bi].release }
+        buffers.truncate(0, from)
       end
 
       # Public direct encoder for `vortex.zstd` (strings or primitive columns).
@@ -2223,6 +2627,8 @@ module Arrow
         mw = Proto::Writer.new
         mw.write_bytes(2, fw.to_slice)
         ArrayNode.new(registry.intern(ENC_ZSTD), mw.to_slice, children: children, buffers: [bi])
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def try_encode_zstd_utf8(
@@ -2290,6 +2696,8 @@ module Arrow
           a.unsafe_as(UInt32) == b.unsafe_as(UInt32)
         {% elsif T == Float64 %}
           a.unsafe_as(UInt64) == b.unsafe_as(UInt64)
+        {% elsif T == Arrow::Float16 %}
+          a.bits == b.bits
         {% else %}
           a == b
         {% end %}
@@ -2434,6 +2842,8 @@ module Arrow
           ends_col.release
           vals_col.release
         end
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def try_encode_runend_bool(
@@ -2471,18 +2881,15 @@ module Arrow
         ends_arr << len.to_u32
         vals_arr << cur
 
-        ends_col = Arrow::UInt32Array.from_values(ends_arr, pool: pool)
-        vals_col = Arrow::BooleanArray.from_values(vals_arr, pool: pool)
-        begin
+        with_children do |owned|
+          owned << (ends_col = Arrow::UInt32Array.from_values(ends_arr, pool: pool))
+          owned << (vals_col = Arrow::BooleanArray.from_values(vals_arr, pool: pool))
           ends_node = encode_node(ends_col, DType.primitive(PType::U32, false), registry, buffers, strategy, depth + 1, pool)
           vals_node = encode_node(vals_col, dtype, registry, buffers, strategy, depth + 1, pool)
           mw = Proto::Writer.new
           mw.write_u32(1, PType::U32.value.to_u32)
           mw.write_u64(2, runs.to_u64)
           ArrayNode.new(registry.intern(ENC_RUNEND), mw.to_slice, children: [ends_node, vals_node])
-        ensure
-          ends_col.release
-          vals_col.release
         end
       end
 
@@ -2560,6 +2967,8 @@ module Arrow
           ends_col.try(&.release)
           vals_col.try(&.release)
         end
+      ensure
+        Arrow.keep_alive(col, ends_buf)
       end
 
       private def try_encode_dict_utf8(
@@ -2588,7 +2997,7 @@ module Arrow
 
         begin
           has_nulls = col.null_count > 0
-          codes_val = has_nulls ? col.validity.try(&.retain) : nil
+          codes_val = has_nulls ? col.validity : nil
           codes_pt, codes_node = encode_dict_codes_narrow(
             res.codes,
             len,
@@ -2666,29 +3075,71 @@ module Arrow
         end
       end
 
-      private def encode_decimal128(
-        col : Arrow::Decimal128Array,
+      # Writes the unscaled values as `vortex.decimal` of the type `values_type` (4 for `I128`, 5
+      # for `I256`).
+      private def encode_decimal(
+        col : Arrow::Decimal128Array | Arrow::Int256Array,
+        values_type : UInt8,
         registry : EncodingRegistry,
         buffers : Array(BufferEntry),
       ) : ArrayNode
         len = col.length
-        byte_len = len * 16
-        raw = Bytes.new(byte_len)
-        if byte_len > 0
-          {% if flag?(:big_endian) %}
-            ptr = col.values_ptr
-            len.times { |i| encode_i128_le(ptr[i]).copy_to(raw[i * 16, 16]) }
-          {% else %}
-            Slice.new(col.values_ptr.as(Pointer(UInt8)), byte_len).copy_to(raw)
-          {% end %}
-        end
-        bi = add_buffer(buffers, raw, 4_u8) # 16-byte aligned I128 values
+        width = 1 << values_type
+        raw = Bytes.new(len.to_i64 * width)
+        {% if flag?(:big_endian) %}
+          len.times do |i|
+            value = col.values_ptr[i]
+            (value.is_a?(Int128) ? encode_i128_le(value) : encode_i256_le(value)).copy_to(raw + i * width)
+          end
+        {% else %}
+          raw.to_unsafe.copy_from(col.values_ptr.as(Pointer(UInt8)), raw.size)
+        {% end %}
+        bi = add_buffer(buffers, raw, 4_u8) # aligned to 16 bytes
         children = [] of ArrayNode
         if vc = encode_validity_child(col, registry, buffers)
           children << vc
         end
-        meta = Proto.encode { |mw| mw.write_uint32_field(1, 4_u32) } # DecimalType::I128 = 4
+        meta = Proto.encode(&.write_uint32_field(1, values_type.to_u32))
         ArrayNode.new(registry.intern(ENC_DECIMAL), meta, children: children, buffers: [bi])
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      # Writes Decimal32 and Decimal64 values as the integers that they are, which compress like
+      # any others.
+      private def encode_small_decimal(
+        col : Arrow::Int32Array | Arrow::Int64Array,
+        dtype : DType,
+        registry : EncodingRegistry,
+        buffers : Array(BufferEntry),
+        strategy : CompressionStrategy,
+        depth : Int32,
+        pool : Arrow::MemoryPool,
+      ) : ArrayNode
+        ptype = col.is_a?(Arrow::Int32Array) ? PType::I32 : PType::I64
+        values = encode_node(col, DType.primitive(ptype, dtype.nullable?), registry, buffers, strategy, depth + 1, pool)
+        meta = Proto.encode(&.write_uint32_field(1, ptype.value.to_u32))
+        ArrayNode.new(registry.intern(ENC_DECIMAL_BYTE_PARTS), meta, children: [values])
+      end
+
+      # Writes the bytes of all values as `vortex.fixed_size_binary`.
+      private def encode_fixed_size_binary(col : Arrow::FixedSizeBinaryArray, registry : EncodingRegistry, buffers : Array(BufferEntry)) : ArrayNode
+        bytes = Bytes.new(col.values_ptr, col.length.to_i64 * col.byte_width, read_only: true)
+        bi = add_buffer(buffers, copy_slice(bytes), fixed_binary_alignment(col.byte_width))
+        validity = encode_validity_child(col, registry, buffers)
+        meta = Proto.encode(&.write_bool_field(1, !validity.nil?))
+        ArrayNode.new(registry.intern(ENC_FIXED_SIZE_BINARY), meta, children: validity ? [validity] : [] of ArrayNode, buffers: [bi])
+      end
+
+      # UUIDs are fixed-size lists of 16 bytes.
+      private def encode_uuids(col : Arrow::FixedSizeBinaryArray, dtype : DType, registry : EncodingRegistry, buffers : Array(BufferEntry)) : ArrayNode
+        bytes = Bytes.new(col.values_ptr, col.length.to_i64 * 16, read_only: true)
+        bi = add_buffer(buffers, copy_slice(bytes), 0_u8)
+        children = [ArrayNode.new(registry.intern(ENC_PRIMITIVE), buffers: [bi])]
+        if validity = encode_validity_child(col, registry, buffers)
+          children << validity
+        end
+        ArrayNode.new(registry.intern(ENC_FIXED_SIZE_LIST), children: children)
       end
 
       private def encode_primitive(
@@ -2778,6 +3229,8 @@ module Arrow
           children << vc
         end
         ArrayNode.new(registry.intern(ENC_VARBINVIEW), children: children, buffers: buf_ids)
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def encode_list(
@@ -2788,16 +3241,19 @@ module Arrow
         strategy : CompressionStrategy,
         depth : Int32,
         pool : Arrow::MemoryPool,
+        mask : Arrow::ValidityBitmap? = nil,
       ) : ArrayNode
         len = col.length
         base_off = col.offsets_ptr[0]
         norm_offs = Array(Int32).new(len + 1) { |i| col.offsets_ptr[i] - base_off }
         end_off = norm_offs.last
-        sliced_vals = col.values.slice(base_off, end_off)
-        offs_col = Arrow::Int32Array.from_values(norm_offs, pool: pool)
-        begin
-          elem_dt = dtype.element_dtype || DType.primitive(PType::I64, true)
-          elems_node = encode_node(sliced_vals, elem_dt, registry, buffers, strategy, depth + 1, pool)
+        with_children do |owned|
+          owned << (sliced_vals = col.values.slice(base_off, end_off))
+          owned << (offs_col = Arrow::Int32Array.from_values(norm_offs, pool: pool))
+          elem_dt = dtype.element_dtype.not_nil!
+          elems_node = encode_masked(sliced_vals, elem_dt, registry, buffers, strategy, depth + 1, pool) do
+            list_mask(col, mask, end_off, pool) { |i| {norm_offs[i], norm_offs[i + 1]} }
+          end
           offs_node = encode_node(offs_col, DType.primitive(PType::I32, false), registry, buffers, strategy, depth + 1, pool)
           children = [elems_node, offs_node]
           if vc = encode_validity_child(col, registry, buffers)
@@ -2807,9 +3263,66 @@ module Arrow
           mw.write_u64(1, end_off.to_u64)
           mw.write_u32(2, PType::I32.value.to_u32)
           ArrayNode.new(registry.intern(ENC_LIST), mw.to_slice, children: children)
+        end
+      end
+
+      # Like `#encode_list`, but stores where each list starts and how long it is.
+      private def encode_listview(
+        col : Arrow::ListArray,
+        dtype : DType,
+        registry : EncodingRegistry,
+        buffers : Array(BufferEntry),
+        strategy : CompressionStrategy,
+        depth : Int32,
+        pool : Arrow::MemoryPool,
+        mask : Arrow::ValidityBitmap? = nil,
+      ) : ArrayNode
+        ends = col.offsets_ptr
+        first = ends[0]
+        i32 = DType.primitive(PType::I32, false)
+        with_children do |owned|
+          owned << (elements = col.values.slice(first, ends[col.length] - first))
+          owned << (starts = Arrow::Int32Array.from_values(Array(Int32).new(col.length) { |i| ends[i] - first }, pool: pool))
+          owned << (sizes = Arrow::Int32Array.from_values(Array(Int32).new(col.length) { |i| ends[i + 1] - ends[i] }, pool: pool))
+          children = [
+            encode_masked(elements, dtype.element_dtype.not_nil!, registry, buffers, strategy, depth + 1, pool) do
+              list_mask(col, mask, elements.length, pool) { |i| {ends[i] - first, ends[i + 1] - first} }
+            end,
+            encode_node(starts, i32, registry, buffers, strategy, depth + 1, pool),
+            encode_node(sizes, i32, registry, buffers, strategy, depth + 1, pool),
+          ]
+          if validity = encode_validity_child(col, registry, buffers)
+            children << validity
+          end
+          meta = Proto::Writer.new
+          meta.write_u64(1, elements.length.to_u64)
+          meta.write_u32(2, PType::I32.value.to_u32)
+          meta.write_u32(3, PType::I32.value.to_u32)
+          ArrayNode.new(registry.intern(ENC_LISTVIEW), meta.to_slice, children: children)
+        end
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      # A map is a list of its entries. Vortex wants that list as `vortex.listview`.
+      private def encode_map(
+        col : Arrow::MapArray,
+        dtype : DType,
+        registry : EncodingRegistry,
+        buffers : Array(BufferEntry),
+        strategy : CompressionStrategy,
+        depth : Int32,
+        pool : Arrow::MemoryPool,
+        mask : Arrow::ValidityBitmap? = nil,
+      ) : ArrayNode
+        raise ArgumentError.new("Vortex map keys cannot be null") if col.keys.null_count > 0
+        list_dtype = map_list_dtype(dtype)
+        list = Arrow::ListArray.new(col.offsets.retain, col.entries.retain, col.length, col.validity.try(&.retain), col.offset, list_dtype.to_data_type)
+        begin
+          entries = encode_listview(list, list_dtype, registry, buffers, strategy, depth, pool, mask)
+          ArrayNode.new(registry.intern(ENC_MAP), children: [entries])
         ensure
-          offs_col.release
-          sliced_vals.release
+          list.release
         end
       end
 
@@ -2821,16 +3334,366 @@ module Arrow
         strategy : CompressionStrategy,
         depth : Int32,
         pool : Arrow::MemoryPool,
+        mask : Arrow::ValidityBitmap? = nil,
       ) : ArrayNode
+        hidden = nil
+        if (col.null_count > 0 || mask) && dtype.field_dtypes.any? { |type| !type.nullable? }
+          hidden = Arrow::ValidityBitmap.combine(col.validity, mask, pool)
+        end
         # Vortex 0.76 `vortex.struct`: validity child is FIRST when present!
         children = [] of ArrayNode
         if vc = encode_validity_child(col, registry, buffers)
           children << vc
         end
         col.children.each_with_index do |c, i|
-          children << encode_node(c, dtype.field_dtypes[i], registry, buffers, strategy, depth + 1, pool)
+          children << encode_node(c, dtype.field_dtypes[i], registry, buffers, strategy, depth + 1, pool, mask: hidden)
         end
         ArrayNode.new(registry.intern(ENC_STRUCT), children: children)
+      ensure
+        hidden.try(&.release)
+      end
+
+      private def encode_fixed_size_list(
+        col : Arrow::FixedSizeListArray,
+        dtype : DType,
+        registry : EncodingRegistry,
+        buffers : Array(BufferEntry),
+        strategy : CompressionStrategy,
+        depth : Int32,
+        pool : Arrow::MemoryPool,
+        mask : Arrow::ValidityBitmap?,
+      ) : ArrayNode
+        size = col.list_size
+        elements = col.values.slice(0, col.length * size)
+        begin
+          children = [encode_masked(elements, dtype.element_dtype.not_nil!, registry, buffers, strategy, depth + 1, pool) do
+            list_mask(col, mask, elements.length, pool) { |i| {i * size, (i + 1) * size} }
+          end]
+          if validity = encode_validity_child(col, registry, buffers)
+            children << validity
+          end
+          ArrayNode.new(registry.intern(ENC_FIXED_SIZE_LIST), children: children)
+        ensure
+          elements.release
+        end
+      end
+
+      private def encode_list_view(
+        col : Arrow::ListViewArray,
+        dtype : DType,
+        registry : EncodingRegistry,
+        buffers : Array(BufferEntry),
+        strategy : CompressionStrategy,
+        depth : Int32,
+        pool : Arrow::MemoryPool,
+      ) : ArrayNode
+        i32 = DType.primitive(PType::I32, false)
+        ranges = Array({Int32, Int32}).new(col.length) do |i|
+          next {0, 0} if col.null?(i) || col.sizes_ptr[i] == 0
+          from, to = col.value_range(i)
+          {from, to - from}
+        end
+        # Only the elements in use are written, which a slice may have few of.
+        first = ranges.min_of? { |from, size| size > 0 ? from : Int32::MAX } || 0
+        last = ranges.max_of? { |from, size| from + size } || 0
+        first = Math.min(first, last)
+        used = Array(Bool).new(last - first, false)
+        ranges.each { |from, size| used.fill(true, from - first, size) if size > 0 }
+        count = used.count(true)
+        with_children do |owned|
+          if count < used.size // 2
+            position = 0
+            places = used.map { |taken| (position += taken ? 1 : 0) - 1 }
+            ranges.map! { |from, size| size > 0 ? {places[from - first], size} : {0, 0} }
+            sel = Arrow::SelectionVector.from_indices((first...last).select { |k| used[k - first] }.map(&.to_u32), pool: pool)
+            begin
+              owned << (elements = Arrow::Kernels.take(col.values, sel, pool))
+            ensure
+              sel.release
+            end
+            used = Array(Bool).new(count, true)
+          else
+            ranges.map! { |from, size| size > 0 ? {from - first, size} : {0, 0} }
+            owned << (elements = col.values.slice(first, last - first))
+          end
+          owned << (starts = Arrow::Int32Array.from_values(ranges.map(&.first), pool: pool))
+          owned << (sizes = Arrow::Int32Array.from_values(ranges.map(&.last), pool: pool))
+          children = [
+            encode_masked(elements, dtype.element_dtype.not_nil!, registry, buffers, strategy, depth + 1, pool) { Arrow::ValidityBitmap.from_bools(used, pool: pool) },
+            encode_node(starts, i32, registry, buffers, strategy, depth + 1, pool),
+            encode_node(sizes, i32, registry, buffers, strategy, depth + 1, pool),
+          ]
+          if validity = encode_validity_child(col, registry, buffers)
+            children << validity
+          end
+          meta = Proto::Writer.new
+          meta.write_u64(1, elements.length.to_u64)
+          meta.write_u32(2, PType::I32.value.to_u32)
+          meta.write_u32(3, PType::I32.value.to_u32)
+          ArrayNode.new(registry.intern(ENC_LISTVIEW), meta.to_slice, children: children)
+        end
+      end
+
+      # `rewrite_layout` made the union sparse already.
+      private def encode_union(
+        col : Arrow::UnionArray,
+        dtype : DType,
+        registry : EncodingRegistry,
+        buffers : Array(BufferEntry),
+        strategy : CompressionStrategy,
+        depth : Int32,
+        pool : Arrow::MemoryPool,
+        mask : Arrow::ValidityBitmap?,
+      ) : ArrayNode
+        len = col.length
+        with_children do |owned|
+          type_ids = fill_buffer(UInt8, len, pool) do |dst|
+            len.times { |i| dst[i] = dtype.union_type_ids[col.child_index_of(col.type_ids_ptr[i])] }
+          end
+          owned << (ids = Arrow::UInt8Array.new(type_ids, len))
+          children = [encode_node(ids, DType.primitive(PType::U8, dtype.nullable?), registry, buffers, strategy, depth + 1, pool)]
+          col.children.each_with_index do |child, k|
+            owned << (rows = child.slice(0, len))
+            children << encode_masked(rows, dtype.field_dtypes[k], registry, buffers, strategy, depth + 1, pool) do
+              Arrow::ValidityBitmap.from_bools(Array(Bool).new(len) { |i| !!mask.try(&.null?(i)) ? false : col.child_index_of(col.type_ids_ptr[i]) == k }, pool: pool)
+            end
+          end
+          ArrayNode.new(registry.intern(ENC_UNION), children: children)
+        end
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      # Writes run-end encoded columns as `vortex.runend`, only the runs in use.
+      private def encode_run_ends(
+        col : Arrow::RunEndEncodedArray,
+        dtype : DType,
+        registry : EncodingRegistry,
+        buffers : Array(BufferEntry),
+        strategy : CompressionStrategy,
+        depth : Int32,
+        pool : Arrow::MemoryPool,
+      ) : ArrayNode
+        ends = [] of UInt32
+        first : Int32? = nil
+        col.each_run do |start, count, run|
+          first ||= run
+          ends << (start + count).to_u32
+        end
+        with_children do |owned|
+          owned << (run_ends = Arrow::UInt32Array.from_values(ends, pool: pool))
+          owned << (values = col.values.slice(first || 0, ends.size))
+          children = [
+            encode_node(run_ends, DType.primitive(PType::U32, false), registry, buffers, strategy, depth + 1, pool),
+            encode_node(values, dtype, registry, buffers, strategy, depth + 1, pool),
+          ]
+          meta = Proto::Writer.new
+          meta.write_u32(1, PType::U32.value.to_u32)
+          meta.write_u64(2, ends.size.to_u64)
+          ArrayNode.new(registry.intern(ENC_RUNEND), meta.to_slice, children: children)
+        end
+      end
+
+      # Encodes the child `col` of a nested array. The block makes the mask of the elements
+      # that are in use; it only runs if there is something to hide.
+      private def encode_masked(
+        col : Arrow::ColumnArray,
+        dtype : DType,
+        registry : EncodingRegistry,
+        buffers : Array(BufferEntry),
+        strategy : CompressionStrategy,
+        depth : Int32,
+        pool : Arrow::MemoryPool,
+        & : -> Arrow::ValidityBitmap?
+      ) : ArrayNode
+        mask = yield if hides_nulls?(col, dtype)
+        encode_node(col, dtype, registry, buffers, strategy, depth, pool, mask: mask)
+      ensure
+        mask.try(&.release)
+      end
+
+      # Whether a column in `col` that cannot have nulls has some.
+      private def hides_nulls?(col : Arrow::ColumnArray, dtype : DType) : Bool
+        return true if !dtype.nullable? && !dtype.tag.union? && col.null_count > 0
+        case col
+        when Arrow::StructArray, Arrow::UnionArray
+          col.children.each_with_index { |child, i| return true if hides_nulls?(child, dtype.field_dtypes[i]) }
+          false
+        when Arrow::ListArray, Arrow::FixedSizeListArray, Arrow::ListViewArray
+          hides_nulls?(col.values, dtype.element_dtype.not_nil!)
+        when Arrow::MapArray
+          hides_nulls?(col.entries, dtype.element_dtype.not_nil!)
+        else
+          false
+        end
+      end
+
+      # The elements of `col` in rows that are neither null nor hidden by `mask`. The block
+      # returns the range of the elements of a row.
+      private def list_mask(col : Arrow::ColumnArray, mask : Arrow::ValidityBitmap?, elements : Int32, pool : Arrow::MemoryPool, & : Int32 -> {Int32, Int32}) : Arrow::ValidityBitmap?
+        return nil if col.null_count == 0 && mask.nil?
+        used = Array(Bool).new(elements, false)
+        col.length.times do |i|
+          next if col.null?(i) || mask.try(&.null?(i))
+          from, to = yield i
+          used.fill(true, from, to - from)
+        end
+        Arrow::ValidityBitmap.from_bools(used, pool: pool)
+      end
+
+      # Whether row `i` of `col` is null, also if it is so because its dictionary entry is.
+      private def null_value?(col : Arrow::ColumnArray, i : Int32) : Bool
+        col.null?(i) || (col.is_a?(Arrow::DictionaryArray) && col.values.null?(col.key_at(i)))
+      end
+
+      # Whether `col` may have rows for which `#null_value?` is true.
+      private def nulls?(col : Arrow::ColumnArray) : Bool
+        col.null_count > 0 || (col.is_a?(Arrow::DictionaryArray) && col.values.null_count > 0)
+      end
+
+      # Returns `col` without its nulls, all of which must be hidden by `mask`.
+      private def without_nulls(col : Arrow::ColumnArray, dtype : DType, mask : Arrow::ValidityBitmap?, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+        col.length.times do |i|
+          next unless null_value?(col, i) && (mask.nil? || mask.valid?(i))
+          raise Arrow::SchemaError.new("Row #{i} of a #{col.data_type} column is null, but the column is declared not nullable")
+        end
+        len = col.length
+        Arrow::Handles.collect do |handles|
+          case col
+          when Arrow::Utf8ViewArray, Arrow::BinaryViewArray
+            views = handles.add(fill_buffer(Arrow::StringView, len, pool, zero: true) do |dst|
+              len.times { |i| dst[i] = col.views_ptr[i] if col.valid?(i) }
+            end)
+            data = col.data_buffers.map { |buffer| handles.add(buffer.retain).as(Arrow::AlignedBuffer) }
+            col.is_a?(Arrow::Utf8ViewArray) ? Arrow::Utf8ViewArray.new(views, data, len, nil) : Arrow::BinaryViewArray.new(views, data, len, nil)
+          when Arrow::StructArray
+            Arrow::StructArray.new(col.field_names, col.children.map { |child| handles.add(child.retain).as(Arrow::ColumnArray) }, len, nil, col.data_type)
+          when Arrow::ListArray
+            Arrow::ListArray.new(handles.add(col.offsets.retain), handles.add(col.values.retain), len, nil, col.offset, col.data_type)
+          when Arrow::MapArray
+            Arrow::MapArray.new(handles.add(col.offsets.retain), handles.add(col.entries.retain), len, nil, col.offset, col.data_type)
+          when Arrow::FixedSizeListArray
+            Arrow::FixedSizeListArray.new(handles.add(col.values.retain), col.list_size, len, nil, col.data_type)
+          when Arrow::ListViewArray
+            offsets = handles.add(fill_buffer(Int32, len, pool, zero: true) { |dst| len.times { |i| dst[i] = col.offsets_ptr[i] if col.valid?(i) } })
+            sizes = handles.add(fill_buffer(Int32, len, pool, zero: true) { |dst| len.times { |i| dst[i] = col.sizes_ptr[i] if col.valid?(i) } })
+            Arrow::ListViewArray.new(offsets, sizes, handles.add(col.values.retain), len, nil, col.data_type)
+          when Arrow::FixedSizeBinaryArray
+            Arrow::FixedSizeBinaryArray.new(handles.add(col.values.retain), len, nil, col.data_type)
+          when Arrow::BooleanArray
+            Arrow::BooleanArray.new(handles.add(col.values.retain), nil, len)
+          when Arrow::Decimal128Array
+            Arrow::Decimal128Array.new(handles.add(col.values.retain), len, nil, col.data_type)
+          when Arrow::DictionaryArray, Arrow::RunEndEncodedArray, Arrow::ConstantArray, Arrow::NullColumnArray
+            fill_nulls(col, dtype, pool)
+          else
+            {% begin %}
+              case col
+              {% for type in %w[Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float16 Float32 Float64 Int256] %}
+                when Arrow::{{type.id}}Array then Arrow::{{type.id}}Array.new(handles.add(col.values.retain), len, nil, col.data_type)
+              {% end %}
+              else raise UnsupportedError.new("Vortex encoder does not support #{col.class}")
+              end
+            {% end %}
+          end
+        end
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      # Expands `col` with zeros in place of its nulls.
+      private def fill_nulls(col : Arrow::ColumnArray, dtype : DType, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+        case col
+        when Arrow::DictionaryArray
+          values = col.values
+          rows = Array(UInt32?).new(col.length) { |i| col.key_at(i).to_u32 unless null_value?(col, i) }
+        when Arrow::RunEndEncodedArray
+          values = col.values
+          rows = Array(UInt32?).new(col.length) { |i| col.physical_index(i).to_u32 if col.valid?(i) }
+        else
+          raise UnsupportedError.new("Vortex encoder does not support #{col.class}") unless col.null_count == col.length
+          return decode_unselected(dtype, col.length, pool)
+        end
+        some = rows.find(&.itself)
+        return decode_unselected(dtype, col.length, pool) unless some
+        sel = Arrow::SelectionVector.from_indices(rows.map { |row| row || some }, pool: pool)
+        begin
+          Arrow::Kernels.take(values, sel, pool)
+        ensure
+          sel.release
+        end
+      end
+
+      # Bytes that rows `from...to` of `col` take without compression, not counting validity.
+      # Dictionaries count as their codes, since every slice of them has all values.
+      def plain_bytes(col : Arrow::ColumnArray, from : Int32, to : Int32) : Int64
+        rows = (to - from).to_i64
+        return 0_i64 if rows == 0
+        case col
+        when Arrow::Utf8ViewArray, Arrow::BinaryViewArray
+          views = col.views_ptr
+          (from...to).sum(rows * sizeof(Arrow::StringView)) { |i| col.null?(i) ? 0_i64 : views[i].length.to_i64 }
+        when Arrow::ListArray
+          offsets = col.offsets_ptr
+          rows * 4 + plain_bytes(col.values, offsets[from], offsets[to])
+        when Arrow::ListViewArray
+          (from...to).sum(rows * 8) { |i| col.null?(i) ? 0_i64 : plain_bytes(col.values, *col.value_range(i)) }
+        when Arrow::MapArray
+          rows * 4 + plain_bytes(col.entries, col.entry_range(from)[0], col.entry_range(to - 1)[1])
+        when Arrow::FixedSizeListArray then plain_bytes(col.values, from * col.list_size, to * col.list_size)
+        when Arrow::StructArray        then col.children.sum(0_i64) { |child| plain_bytes(child, from, to) }
+        when Arrow::UnionArray
+          (from...to).sum(rows) { |i| child, at = col.locate(i); plain_bytes(child, at, at + 1) }
+        when Arrow::RunEndEncodedArray
+          (from...to).sum(0_i64) { |i| at = col.physical_index(i); plain_bytes(col.values, at, at + 1) }
+        when Arrow::ConstantArray                        then plain_bytes(col.value, 0, 1)
+        when Arrow::BooleanArray, Arrow::NullColumnArray then rows // 8
+        when Arrow::DictionaryArray                      then rows * 4
+        when Arrow::FixedSizeBinaryArray                 then rows * col.byte_width
+        when Arrow::Decimal128Array                      then rows * 16
+        when Arrow::Int256Array                          then rows * 32
+        else                                                  rows * 8
+        end
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      # Returns the array to write in place of `col`, or `nil` if that is `col` itself.
+      private def rewrite_layout(col : Arrow::ColumnArray, strategy : CompressionStrategy, pool : Arrow::MemoryPool) : Arrow::ColumnArray?
+        case col
+        when Arrow::RunEndEncodedArray
+          return nil unless strategy.canonical? || col.empty?
+          sel = col.value_indices(pool)
+          begin
+            Arrow::Kernels.take(col.values, sel, pool)
+          ensure
+            sel.release
+          end
+        when Arrow::UnionArray
+          col.mode.dense? ? sparse_union(col, pool) : nil
+        end
+      end
+
+      # Vortex only has sparse unions. Rows that a child has no value for repeat its first one.
+      private def sparse_union(col : Arrow::UnionArray, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+        len = col.length
+        offsets = col.offsets_ptr?.not_nil!
+        fields = col.data_type.child_fields || [] of Arrow::Field
+        Arrow::Handles.collect do |handles|
+          children = col.children.map_with_index do |child, k|
+            next handles.add(decode_unselected(DType.from_field(fields[k]), len, pool)).as(Arrow::ColumnArray) if child.empty?
+            rows = Arrow::SelectionVector.new(fill_buffer(UInt32, len, pool, zero: true) do |dst|
+              len.times { |i| dst[i] = offsets[i].to_u32! if col.child_index(i) == k }
+            end, len)
+            begin
+              handles.add(Arrow::Kernels.take(child, rows, pool)).as(Arrow::ColumnArray)
+            ensure
+              rows.release
+            end
+          end
+          type = Arrow::DataType.union(fields, Arrow::UnionMode::Sparse, col.data_type.union_type_ids)
+          Arrow::UnionArray.new(handles.add(col.type_ids.retain), children, len, type)
+        end
       end
 
       # =======================================================================
@@ -2844,8 +3707,54 @@ module Arrow
         buffers : Array(Bytes),
         pool : Arrow::MemoryPool,
       ) : Arrow::ColumnArray
+        raise Error.new("Negative Vortex array length #{len}") if len < 0
         enc_id = registry.resolve(node.encoding_idx)
-        decode_by_id(enc_id, node.metadata, node.children, node.buffers.map { |bi| buffers[bi.to_i32] }, dtype, len, registry, buffers, pool)
+        arr = decode_by_id(enc_id, node.metadata, node.children, node.buffers.map { |bi| buffers[bi.to_i32] }, dtype, len, registry, buffers, pool)
+        if arr.length != len
+          actual = arr.length
+          arr.release
+          raise Error.new("Vortex #{enc_id} decoded to #{actual} rows, expected #{len}")
+        end
+        check_kind(arr, dtype)
+      end
+
+      # Raises (releasing `arr`) if an encoding that does not fit `dtype`, such as `vortex.bool`
+      # below an integer column, produced another kind of array.
+      private def check_kind(arr : Arrow::ColumnArray, dtype : DType) : Arrow::ColumnArray
+        stor = dtype.storage_dtype
+        ok = case stor.tag
+             when .bool?              then arr.is_a?(Arrow::BooleanArray)
+             when .utf8?              then arr.is_a?(Arrow::Utf8ViewArray | Arrow::DictionaryArray)
+             when .binary?            then arr.is_a?(Arrow::BinaryViewArray | Arrow::DictionaryArray)
+             when .decimal?           then stor.decimal_precision > 38 ? arr.is_a?(Arrow::Int256Array) : arr.is_a?(Arrow::Decimal128Array)
+             when .map?               then arr.is_a?(Arrow::MapArray)
+             when .list?              then arr.is_a?(Arrow::ListArray)
+             when .fixed_size_list?   then dtype.uuid? ? arr.is_a?(Arrow::FixedSizeBinaryArray) : arr.is_a?(Arrow::FixedSizeListArray)
+             when .fixed_size_binary? then arr.is_a?(Arrow::FixedSizeBinaryArray)
+             when .struct?, .variant? then arr.is_a?(Arrow::StructArray)
+             when .union?             then arr.is_a?(Arrow::UnionArray)
+             when .primitive?         then kind_of_ptype?(arr, stor.ptype.not_nil!)
+             else                          true
+             end
+        return arr if ok
+        arr.release
+        raise Error.new("Vortex array decoded to #{arr.class}, which does not fit #{dtype.tag}")
+      end
+
+      private def kind_of_ptype?(arr : Arrow::ColumnArray, ptype : PType) : Bool
+        case ptype
+        in .u8?  then arr.is_a?(Arrow::UInt8Array)
+        in .u16? then arr.is_a?(Arrow::UInt16Array)
+        in .u32? then arr.is_a?(Arrow::UInt32Array)
+        in .u64? then arr.is_a?(Arrow::UInt64Array)
+        in .i8?  then arr.is_a?(Arrow::Int8Array)
+        in .i16? then arr.is_a?(Arrow::Int16Array)
+        in .i32? then arr.is_a?(Arrow::Int32Array)
+        in .i64? then arr.is_a?(Arrow::Int64Array)
+        in .f16? then arr.is_a?(Arrow::Float16Array)
+        in .f32? then arr.is_a?(Arrow::Float32Array)
+        in .f64? then arr.is_a?(Arrow::Float64Array)
+        end
       end
 
       private def decode_by_id(
@@ -2922,9 +3831,136 @@ module Arrow
           decode_pco(meta, children, node_bufs, dtype, len, registry, all_buffers, pool)
         when ENC_DECIMAL
           decode_decimal(meta, children, node_bufs, dtype, len, registry, all_buffers, pool)
+        when ENC_DECIMAL_BYTE_PARTS
+          decode_decimal_byte_parts(meta, children, dtype, len, registry, all_buffers, pool)
         else
-          raise UnsupportedError.new("Unsupported Vortex 0.76 array encoding: #{enc_id}")
+          decode_extended(enc_id, meta, children, node_bufs, dtype, len, Source.new(registry, all_buffers, pool))
         end
+      end
+
+      # -----------------------------------------------------------------------
+      # Ownership and bounds helpers
+      # -----------------------------------------------------------------------
+
+      # Allocates a buffer of `count` elements of `width` bytes and yields its pointer to be
+      # filled, releasing the buffer if filling raises.
+      private def fill_buffer(t : T.class, count : Int32, pool : Arrow::MemoryPool, zero : Bool = false, width : Int32 = sizeof(T), & : Pointer(T) ->) : Arrow::AlignedBuffer forall T
+        buf = Arrow::AlignedBuffer.allocate(count.to_i64 * width, pool: pool, zero: zero)
+        begin
+          yield buf.as_ptr(T)
+        rescue ex
+          buf.release
+          raise ex
+        end
+        buf
+      end
+
+      # Yields a list for decoded child columns; everything in it is released afterwards.
+      private def with_children(& : Array(Arrow::ColumnArray) ->)
+        owned = [] of Arrow::ColumnArray
+        begin
+          yield owned
+        ensure
+          owned.each(&.release)
+        end
+      end
+
+      private def require_bytes(raw : Bytes, needed : Int64, what : String) : Nil
+        raise Error.new("Vortex #{what} buffer holds #{raw.size} bytes, needs #{needed}") if raw.size < needed
+      end
+
+      # Raises unless the first `count` values at `ptr` are all below `limit`, ignoring
+      # the null slots of `nulls`.
+      @[AlwaysInline]
+      private def check_index_range(ptr : Pointer(T), count : Int32, limit : Int32, nulls : Arrow::ColumnArray? = nil) : Nil forall T
+        return if count == 0
+        {% if T == UInt8 || T == UInt16 %}
+          return if limit > T::MAX
+        {% end %}
+        max = ptr[0]
+        min = max
+        count.times do |i|
+          v = ptr[i]
+          max = v if v > max
+          {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
+            min = v if v < min
+          {% end %}
+        end
+        return unless min < 0 || max >= limit
+        if nulls
+          bad = (0...count).find { |i| !nulls.null?(i) && !(0 <= ptr[i] < limit) }
+          return unless bad
+          max = min = ptr[bad]
+        end
+        raise Error.new("Vortex dictionary code #{min < 0 ? min : max} out of bounds for #{limit} values")
+      end
+
+      # Validates every non-null dictionary code of `codes` against `limit` values.
+      private def check_codes(codes : Arrow::ColumnArray, count : Int32, limit : Int32) : Nil
+        raise Error.new("Vortex dictionary has #{codes.length} codes, needs #{count}") if codes.length < count
+        nulls = codes if codes.null_count > 0
+        case codes
+        when Arrow::UInt8Array  then check_index_range(codes.values_ptr, count, limit, nulls)
+        when Arrow::UInt16Array then check_index_range(codes.values_ptr, count, limit, nulls)
+        when Arrow::UInt32Array then check_index_range(codes.values_ptr, count, limit, nulls)
+        when Arrow::UInt64Array then check_index_range(codes.values_ptr, count, limit, nulls)
+        when Arrow::Int8Array   then check_index_range(codes.values_ptr, count, limit, nulls)
+        when Arrow::Int16Array  then check_index_range(codes.values_ptr, count, limit, nulls)
+        when Arrow::Int32Array  then check_index_range(codes.values_ptr, count, limit, nulls)
+        when Arrow::Int64Array  then check_index_range(codes.values_ptr, count, limit, nulls)
+        else                         raise UnsupportedError.new("Expected integer dictionary codes, got #{codes.class}")
+        end
+      ensure
+        Arrow.keep_alive(codes)
+      end
+
+      # Decodes the patch children starting at `children[first]` and applies them to
+      # `base`, whose ownership passes to this method.
+      private def decode_and_apply_patches(
+        base : Arrow::ColumnArray,
+        children : Array(ArrayNode),
+        first : Int32,
+        meta : PatchesMeta,
+        dtype : DType,
+        len : Int32,
+        registry : EncodingRegistry,
+        all_buffers : Array(Bytes),
+        pool : Arrow::MemoryPool,
+        preserve_validity : Bool = false,
+        chunked : Bool = false,
+        picks : Array(UInt32)? = nil,
+      ) : Arrow::ColumnArray
+        return base if meta.len == 0_u64
+        with_children do |owned|
+          begin
+            count = meta.len.to_i32
+            owned << (idxs = decode_node(children[first], DType.primitive(meta.indices_ptype, false), count, registry, all_buffers, pool))
+            owned << (vals = decode_node(children[first + 1], dtype, count, registry, all_buffers, pool))
+            chunk_offs : Arrow::ColumnArray? = nil
+            if chunked && (co_pt = meta.chunk_offsets_ptype) && (co_len = meta.chunk_offsets_len) && co_len > 0_u64
+              owned << (chunk_offs = decode_node(children[first + 2], DType.primitive(co_pt, false), co_len.to_i32, registry, all_buffers, pool))
+            end
+            pairs = resolve_patches(idxs, meta.offset, len, chunk_offs, meta.offset_within_chunk)
+            pairs = pick_patches(pairs, picks) if picks
+          rescue ex
+            base.release
+            raise ex
+          end
+          apply_patches(base, vals, pairs, picks.try(&.size) || len, pool, preserve_validity: preserve_validity)
+        end
+      end
+
+      # Returns the patches of the rows `picks`, as patches of their positions in `picks`.
+      private def pick_patches(pairs : Array({Int32, Int32}), picks : Array(UInt32)) : Array({Int32, Int32})
+        unless pairs.each_cons_pair.all? { |a, b| a[1] < b[1] }
+          pairs = pairs.sort_by { |_, tidx| tidx }
+        end
+        picked = [] of {Int32, Int32}
+        picks.each_with_index do |row, i|
+          at = pairs.bsearch { |_, tidx| tidx >= row }
+          picked << {at[0], i} if at && at[1] == row
+        end
+        picked
       end
 
       # -----------------------------------------------------------------------
@@ -2940,15 +3976,8 @@ module Arrow
         return nil unless child
         bool_arr = decode_node(child, DType.bool(false), len, registry, all_buffers, pool).as(Arrow::BooleanArray)
         begin
-          # Check if all true -> nil (no validity bitmap needed)
-          all_valid = true
-          len.times do |i|
-            unless bool_arr.raw_value(i)
-              all_valid = false
-              break
-            end
-          end
-          return nil if all_valid
+          bits = bool_arr.values
+          return nil if bits.length == len && bits.all_valid?
           bool_arr.values.retain
         ensure
           bool_arr.release
@@ -2967,10 +3996,10 @@ module Arrow
         all_buffers : Array(Bytes),
         pool : Arrow::MemoryPool,
       ) : Arrow::ColumnArray
-        validity = decode_validity_child(children[0]?, len, registry, all_buffers, pool)
         raw = node_bufs[0]? || Bytes.empty
         stor = dtype.storage_dtype
         if stor.tag.decimal?
+          validity = decode_validity_child(children[0]?, len, registry, all_buffers, pool)
           # Infer decimal integer width from raw byte length if encoded via Primitive
           val_type = if len > 0
                        case raw.size // len
@@ -2985,9 +4014,10 @@ module Arrow
                      else
                        3_u8
                      end
-          return build_decimal128_from_raw(val_type, dtype.to_data_type, raw, len, validity, pool)
+          return build_decimal_from_raw(val_type, dtype.to_data_type, raw, len, validity, pool)
         end
         ptype = stor.ptype || raise Error.new("Primitive encoding requires Primitive DType, got #{dtype.tag}")
+        validity = decode_validity_child(children[0]?, len, registry, all_buffers, pool)
         build_primitive_from_raw(ptype, dtype.to_data_type, raw, len, validity, pool)
       end
 
@@ -3007,6 +4037,7 @@ module Arrow
         ptype = stor.ptype
         return nil unless ptype
         raw = node_bufs[0]? || Bytes.empty
+        require_bytes(raw, full_len.to_i64 * ptype.byte_width, "primitive")
         full_val = decode_validity_child(children[0]?, full_len, registry, all_buffers, pool)
         validity = if v = full_val
                      sv = v.slice(start_row, slice_len)
@@ -3016,8 +4047,7 @@ module Arrow
                      nil
                    end
         bw = ptype.byte_width
-        byte_start = start_row * bw
-        sub_raw = byte_start < raw.size ? raw[byte_start, Math.min(slice_len * bw, raw.size - byte_start)] : Bytes.empty
+        sub_raw = raw[start_row * bw, slice_len * bw]
         build_primitive_from_raw(ptype, dtype.to_data_type, sub_raw, slice_len, validity, pool)
       end
 
@@ -3034,8 +4064,9 @@ module Arrow
         stor = dtype.storage_dtype
         return nil if stor.tag.decimal?
         ptype = stor.ptype
-        return nil unless ptype && !ptype.f16?
+        return nil unless ptype
         raw = node_bufs[0]? || Bytes.empty
+        require_bytes(raw, full_len.to_i64 * ptype.byte_width, "primitive")
         full_val = decode_validity_child(children[0]?, full_len, registry, all_buffers, pool)
         out_len = row_indices.size
         validity = if fv = full_val
@@ -3058,6 +4089,7 @@ module Arrow
           when .i16? then gather_prim_raw(Int16, dt, raw, row_indices, validity, pool)
           when .i32? then gather_prim_raw(Int32, dt, raw, row_indices, validity, pool)
           when .i64? then gather_prim_raw(Int64, dt, raw, row_indices, validity, pool)
+          when .f16? then gather_prim_raw(Arrow::Float16, dt, raw, row_indices, validity, pool)
           when .f32? then gather_prim_raw(Float32, dt, raw, row_indices, validity, pool)
           when .f64? then gather_prim_raw(Float64, dt, raw, row_indices, validity, pool)
           else            nil
@@ -3077,11 +4109,10 @@ module Arrow
         pool : Arrow::MemoryPool,
       ) : Arrow::PrimitiveArray(T) forall T
         out_len = row_indices.size
-        buf = Arrow::AlignedBuffer.allocate(out_len.to_i64 * sizeof(T), pool: pool, zero: false)
-        dst = buf.as_ptr(T)
-        src = raw.to_unsafe.as(Pointer(T))
-        idx_ptr = row_indices.to_unsafe
-        out_len.times { |i| dst[i] = src[idx_ptr[i].to_i32] }
+        src = Slice.new(raw.to_unsafe.as(Pointer(T)), raw.size // sizeof(T))
+        buf = fill_buffer(T, out_len, pool) do |dst|
+          row_indices.each_with_index { |ri, i| dst[i] = src[ri] }
+        end
         Arrow::PrimitiveArray(T).new(buf, out_len, validity, dt)
       end
 
@@ -3111,8 +4142,8 @@ module Arrow
         end
       end
 
-      # Decodes `vortex.decimal` (`DecimalArray` / `DecimalMetadata`) into `Decimal128Array`
-      # preserving exact unscaled `Int128` values, precision, and scale.
+      # Decodes `vortex.decimal` (`DecimalArray` / `DecimalMetadata`) into the unscaled values of
+      # a `Decimal128Array`, or of an `Int256Array` above 38 digits.
       # Supports all Vortex `DecimalType` widths (I8..I256).
       private def decode_decimal(
         meta : Bytes,
@@ -3123,7 +4154,8 @@ module Arrow
         registry : EncodingRegistry,
         all_buffers : Array(Bytes),
         pool : Arrow::MemoryPool,
-      ) : Arrow::Decimal128Array
+      ) : Arrow::ColumnArray
+        raise Error.new("#{ENC_DECIMAL} cannot hold #{dtype.tag}") unless dtype.storage_dtype.tag.decimal?
         values_type = 0_u8
         unless meta.empty?
           r = Proto::Reader.new(meta)
@@ -3137,52 +4169,133 @@ module Arrow
         end
         validity = decode_validity_child(children[0]?, len, registry, all_buffers, pool)
         raw = node_bufs[0]? || Bytes.empty
-        build_decimal128_from_raw(values_type, dtype.to_data_type, raw, len, validity, pool)
+        build_decimal_from_raw(values_type, dtype.to_data_type, raw, len, validity, pool)
       end
 
-      private def build_decimal128_from_raw(
+      # Decodes `vortex.decimal_byte_parts`: the unscaled values as a signed integer child.
+      private def decode_decimal_byte_parts(
+        meta : Bytes,
+        children : Array(ArrayNode),
+        dtype : DType,
+        len : Int32,
+        registry : EncodingRegistry,
+        all_buffers : Array(Bytes),
+        pool : Arrow::MemoryPool,
+      ) : Arrow::ColumnArray
+        msp_ptype = PType::U8
+        lower_parts = 0_u64
+        r = Proto::Reader.new(meta)
+        r.each_field do |f, w|
+          case f
+          when 1 then msp_ptype = PType.from_value(r.read_varint.to_u8)
+          when 2 then lower_parts = r.read_varint
+          else        r.skip(w)
+          end
+        end
+        raise UnsupportedError.new("Unsupported vortex.decimal_byte_parts with #{lower_parts} lower parts") if lower_parts != 0
+        raise Error.new("vortex.decimal_byte_parts requires a decimal dtype, got #{dtype.tag}") unless dtype.storage_dtype.tag.decimal?
+
+        with_children do |owned|
+          owned << (msp = decode_node(children[0], DType.primitive(msp_ptype, dtype.nullable?), len, registry, all_buffers, pool))
+          build_decimals(dtype.to_data_type, len, msp.validity.try(&.retain), pool) { |i| read_int_at(msp, i).to_i128 }
+        end
+      end
+
+      # Builds a decimal array of type `dt` from the unscaled values that the block returns for
+      # the valid rows. Takes ownership of `validity`.
+      private def build_decimals(dt : Arrow::DataType, len : Int32, validity : Arrow::ValidityBitmap?, pool : Arrow::MemoryPool, & : Int32 -> Int128 | Arrow::Int256) : Arrow::ColumnArray
+        if dt.kind.decimal256?
+          buf = fill_buffer(Arrow::Int256, len, pool) do |dst|
+            len.times do |i|
+              value = validity && validity.null?(i) ? 0_i128 : yield(i)
+              dst[i] = value.is_a?(Int128) ? Arrow::Int256.new(value) : value
+            end
+          end
+          return Arrow::Int256Array.new(buf, len, validity, dt)
+        end
+        buf = fill_buffer(Int128, len, pool) do |dst|
+          len.times do |i|
+            value = validity && validity.null?(i) ? 0_i128 : yield(i)
+            dst[i] = value.is_a?(Int128) ? value : narrow_decimal(value)
+          end
+        end
+        Arrow::Decimal128Array.new(buf, len, validity, dt)
+      rescue ex
+        validity.try(&.release)
+        raise ex
+      end
+
+      private def narrow_decimal(value : Arrow::Int256) : Int128
+        low = value.to_i128!
+        raise Error.new("Vortex decimal value #{value} exceeds 38 digits") if Arrow::Int256.new(low) != value
+        low
+      end
+
+      private def build_decimal_from_raw(
         values_type : UInt8,
         dt : Arrow::DataType,
         raw : Bytes,
         len : Int32,
         validity : Arrow::ValidityBitmap?,
         pool : Arrow::MemoryPool,
-      ) : Arrow::Decimal128Array
-        buf = Arrow::AlignedBuffer.allocate(len.to_i64 * 16_i64, pool: pool, zero: true)
+      ) : Arrow::ColumnArray
         begin
-          {% unless flag?(:big_endian) %}
-            if values_type == 4_u8 && len > 0
-              take = Math.min(len * 16, raw.size)
-              raw[0, take].copy_to(buf.to_slice[0, take]) if take > 0
-              return Arrow::Decimal128Array.new(buf, len, validity, dt)
-            end
-          {% end %}
-          dst = buf.as_ptr(Int128)
-          len.times do |i|
-            next if validity && validity.null?(i)
-            dst[i] = case values_type
-                     when 0_u8 # I8
-                       i < raw.size ? raw[i].to_i8!.to_i128 : 0_i128
-                     when 1_u8 # I16
-                       (i * 2 + 2 <= raw.size) ? IO::ByteFormat::LittleEndian.decode(Int16, raw[i * 2, 2]).to_i128 : 0_i128
-                     when 2_u8 # I32
-                       (i * 4 + 4 <= raw.size) ? IO::ByteFormat::LittleEndian.decode(Int32, raw[i * 4, 4]).to_i128 : 0_i128
-                     when 3_u8 # I64
-                       (i * 8 + 8 <= raw.size) ? IO::ByteFormat::LittleEndian.decode(Int64, raw[i * 8, 8]).to_i128 : 0_i128
-                     when 4_u8 # I128 (two's complement little-endian)
-                       (i * 16 + 16 <= raw.size) ? decode_signed_le_i128(raw[i * 16, 16]) : 0_i128
-                     when 5_u8 # I256 (two's complement little-endian; low 128 bits)
-                       (i * 32 + 32 <= raw.size) ? decode_signed_le_i128(raw[i * 32, 16]) : 0_i128
-                     else
-                       raise UnsupportedError.new("Unsupported Vortex DecimalType: #{values_type}")
-                     end
-          end
-          Arrow::Decimal128Array.new(buf, len, validity, dt)
+          raise UnsupportedError.new("Unsupported Vortex DecimalType: #{values_type}") if values_type > 5_u8
+          require_bytes(raw, len.to_i64 << values_type, "decimal")
         rescue ex
-          buf.release
           validity.try(&.release)
           raise ex
         end
+        {% unless flag?(:big_endian) %}
+          # The file holds just what the array does.
+          wide = dt.kind.decimal256?
+          if values_type == (wide ? 5_u8 : 4_u8)
+            size = len.to_i64 << values_type
+            begin
+              buf = fill_buffer(UInt8, len, pool, width: 1 << values_type) { |dst| dst.copy_from(raw.to_unsafe, size) }
+            rescue ex
+              validity.try(&.release)
+              raise ex
+            end
+            return wide ? Arrow::Int256Array.new(buf, len, validity, dt) : Arrow::Decimal128Array.new(buf, len, validity, dt)
+          end
+        {% end %}
+        build_decimals(dt, len, validity, pool) do |i|
+          case values_type
+          when 0_u8 then raw[i].to_i8!.to_i128
+          when 1_u8 then IO::ByteFormat::LittleEndian.decode(Int16, raw[i * 2, 2]).to_i128
+          when 2_u8 then IO::ByteFormat::LittleEndian.decode(Int32, raw[i * 4, 4]).to_i128
+          when 3_u8 then IO::ByteFormat::LittleEndian.decode(Int64, raw[i * 8, 8]).to_i128
+          when 4_u8 then decode_signed_le_i128(raw[i.to_i64 * 16, 16])
+          else           decode_signed_le_i256(raw[i.to_i64 * 32, 32])
+          end
+        end
+      end
+
+      # :nodoc:
+      # The bytes of a decimal scalar, and the value that they stand for.
+      def decimal_bytes(value : Int32 | Int64 | Int128 | Arrow::Int256) : Bytes
+        value.is_a?(Arrow::Int256) ? encode_i256_le(value) : encode_i128_le(value.to_i128)
+      end
+
+      # :nodoc:
+      def decimal_from(bytes : Bytes) : Arrow::Int256
+        decode_signed_le_i256(bytes)
+      end
+
+      # Reads a little-endian two's complement integer of up to 32 bytes.
+      private def decode_signed_le_i256(slice : Bytes) : Arrow::Int256
+        raise Error.new("Vortex decimal value has #{slice.size} bytes") if slice.size > 32
+        return Arrow::Int256.new(0) if slice.empty?
+        fill = slice[-1] & 0x80 == 0 ? 0_u8 : 0xFF_u8
+        big = StaticArray(UInt8, 32).new(fill)
+        slice.each_with_index { |byte, i| big[31 - i] = byte }
+        Arrow::Int256.from_big_endian(big.to_slice)
+      end
+
+      private def encode_i256_le(value : Arrow::Int256) : Bytes
+        big = value.to_big_endian
+        Bytes.new(32) { |i| big[31 - i] }
       end
 
       private def decode_signed_le_i128(slice : Bytes) : Int128
@@ -3193,6 +4306,9 @@ module Arrow
         n.times do |i|
           u |= slice[i].to_u128 << (i * 8)
         end
+        # Wider integers are fine as long as the extra bytes are only sign extension.
+        fill = neg ? 0xFF_u8 : 0_u8
+        raise UnsupportedError.new("Vortex decimal value exceeds 128 bits") unless slice[n..].all?(fill)
         if neg && n < 16
           (n...16).each { |i| u |= 0xFF_u128 << (i * 8) }
         end
@@ -3209,7 +4325,7 @@ module Arrow
       private def build_primitive_from_raw(
         ptype : PType,
         dt : Arrow::DataType,
-        raw : Bytes,
+        raw : Bytes?,
         len : Int32,
         validity : Arrow::ValidityBitmap?,
         pool : Arrow::MemoryPool,
@@ -3226,14 +4342,7 @@ module Arrow
           when .i64? then copy_prim_buf(Int64, dt, raw, len, validity, pool)
           when .f32? then copy_prim_buf(Float32, dt, raw, len, validity, pool)
           when .f64? then copy_prim_buf(Float64, dt, raw, len, validity, pool)
-          when .f16?
-            buf = Arrow::AlignedBuffer.allocate(len * 4, pool: pool, zero: false)
-            dst = buf.as_ptr(Float32)
-            len.times do |i|
-              bits = IO::ByteFormat::LittleEndian.decode(UInt16, raw[i * 2, 2])
-              dst[i] = f16_to_f32(bits)
-            end
-            Arrow::Float32Array.new(buf, len, validity, Arrow::DataType.float32)
+          when .f16? then copy_prim_buf(Arrow::Float16, dt, raw, len, validity, pool)
           else
             raise UnsupportedError.new("Unsupported Vortex PType: #{ptype}")
           end
@@ -3243,18 +4352,41 @@ module Arrow
         end
       end
 
+      # Wraps `buf`, which holds `len` values of `ptype`, in the matching array class.
+      private def primitive_from_buffer(
+        ptype : PType,
+        dt : Arrow::DataType,
+        buf : Arrow::AlignedBuffer,
+        len : Int32,
+        validity : Arrow::ValidityBitmap?,
+      ) : Arrow::ColumnArray
+        case ptype
+        in .u8?  then Arrow::UInt8Array.new(buf, len, validity, dt)
+        in .u16? then Arrow::UInt16Array.new(buf, len, validity, dt)
+        in .u32? then Arrow::UInt32Array.new(buf, len, validity, dt)
+        in .u64? then Arrow::UInt64Array.new(buf, len, validity, dt)
+        in .i8?  then Arrow::Int8Array.new(buf, len, validity, dt)
+        in .i16? then Arrow::Int16Array.new(buf, len, validity, dt)
+        in .i32? then Arrow::Int32Array.new(buf, len, validity, dt)
+        in .i64? then Arrow::Int64Array.new(buf, len, validity, dt)
+        in .f16? then Arrow::Float16Array.new(buf, len, validity, dt)
+        in .f32? then Arrow::Float32Array.new(buf, len, validity, dt)
+        in .f64? then Arrow::Float64Array.new(buf, len, validity, dt)
+        end
+      end
+
       private def copy_prim_buf(
         t : T.class,
         dt : Arrow::DataType,
-        raw : Bytes,
+        raw : Bytes?,
         len : Int32,
         validity : Arrow::ValidityBitmap?,
         pool : Arrow::MemoryPool,
       ) : Arrow::PrimitiveArray(T) forall T
-        byte_len = len * sizeof(T)
-        buf = Arrow::AlignedBuffer.allocate(byte_len, pool: pool, zero: true)
-        take = Math.min(byte_len, raw.size)
-        raw[0, take].copy_to(buf.to_slice[0, take]) if take > 0
+        byte_len = len.to_i64 * sizeof(T)
+        require_bytes(raw, byte_len, "primitive") if raw
+        buf = Arrow::AlignedBuffer.allocate(byte_len, pool: pool, zero: raw.nil?)
+        raw.to_unsafe.copy_to(buf.data_ptr, byte_len) if raw
         Arrow::PrimitiveArray(T).new(buf, len, validity, dt)
       end
 
@@ -3280,101 +4412,74 @@ module Arrow
       ) : Arrow::ColumnArray
         stor = dtype.storage_dtype
         dt = dtype.to_data_type
+        return rewrap_data_type(decode_constant_from_scalar(sc, stor, len, pool), dt) if dtype.uuid?
 
         if sc.null?
-          vb = Arrow::ValidityBitmapBuilder.new(len, pool: pool)
-          len.times { vb.append(false) }
-          validity = vb.finish
-          return build_all_null_array(stor, dt, len, validity, pool)
+          return build_all_null_array(stor, dt, len, Arrow::ValidityBitmap.new_filled(len, false, pool), pool)
         end
 
         case stor.tag
         when .null?
-          vb = Arrow::ValidityBitmapBuilder.new(len, pool: pool)
-          len.times { vb.append(false) }
-          build_all_null_array(stor, dt, len, vb.finish, pool)
+          build_all_null_array(stor, dt, len, nil, pool)
         when .bool?
-          Arrow::BooleanArray.from_values(Array(Bool).new(len, sc.bool_val), pool: pool)
+          raise Error.new("Vortex Bool constant holds a #{sc.kind} scalar") unless sc.kind.bool?
+          Arrow::BooleanArray.new(Arrow::ValidityBitmap.new_filled(len, sc.bool_val, pool), nil, len)
         when .utf8?
-          raw = sc.kind.bytes? ? sc.bytes_val : sc.str_val.to_slice
-          builder = Arrow::Utf8ViewArrayBuilder.new(len, pool: pool)
-          begin
-            len.times { builder.append_bytes(raw) }
-            builder.finish
-          rescue ex
-            builder.release
-            raise ex
-          end
+          raise Error.new("Vortex #{stor.tag} constant holds a #{sc.kind} scalar") unless sc.kind.bytes? || sc.kind.string?
+          repeat_bytes(Arrow::Utf8ViewArray, sc.as_bytes, len, pool)
         when .binary?
-          raw = sc.kind.bytes? ? sc.bytes_val : sc.str_val.to_slice
-          builder = Arrow::BinaryViewArrayBuilder.new(len, pool: pool)
-          begin
-            len.times { builder.append_bytes(raw) }
-            builder.finish
-          rescue ex
-            builder.release
-            raise ex
-          end
+          raise Error.new("Vortex #{stor.tag} constant holds a #{sc.kind} scalar") unless sc.kind.bytes? || sc.kind.string?
+          repeat_bytes(Arrow::BinaryViewArray, sc.as_bytes, len, pool)
         when .primitive?
           pt = stor.ptype.not_nil!
+          matches = case pt
+                    when .f16? then sc.kind.f16? || (sc.kind.u_int64? && sc.as_u64 <= UInt16::MAX) # older writers store the bits as an integer
+                    when .f32? then sc.kind.float32?
+                    when .f64? then sc.kind.float64?
+                    else            sc.kind.int64? || sc.kind.u_int64?
+                    end
+          raise Error.new("Vortex #{pt} constant holds a #{sc.kind} scalar") unless matches
           case pt
-          when .u8?  then fill_prim_const(UInt8, dt, len, sc.u64_val.to_u8!, pool)
-          when .u16? then fill_prim_const(UInt16, dt, len, sc.u64_val.to_u16!, pool)
-          when .u32? then fill_prim_const(UInt32, dt, len, sc.u64_val.to_u32!, pool)
-          when .u64? then fill_prim_const(UInt64, dt, len, sc.u64_val, pool)
-          when .i8?  then fill_prim_const(Int8, dt, len, sc.i64_val.to_i8!, pool)
-          when .i16? then fill_prim_const(Int16, dt, len, sc.i64_val.to_i16!, pool)
-          when .i32? then fill_prim_const(Int32, dt, len, sc.i64_val.to_i32!, pool)
-          when .i64? then fill_prim_const(Int64, dt, len, sc.i64_val, pool)
+          when .u8?  then fill_prim_const(UInt8, dt, len, sc.as_u64.to_u8!, pool)
+          when .u16? then fill_prim_const(UInt16, dt, len, sc.as_u64.to_u16!, pool)
+          when .u32? then fill_prim_const(UInt32, dt, len, sc.as_u64.to_u32!, pool)
+          when .u64? then fill_prim_const(UInt64, dt, len, sc.as_u64, pool)
+          when .i8?  then fill_prim_const(Int8, dt, len, sc.as_i64.to_i8!, pool)
+          when .i16? then fill_prim_const(Int16, dt, len, sc.as_i64.to_i16!, pool)
+          when .i32? then fill_prim_const(Int32, dt, len, sc.as_i64.to_i32!, pool)
+          when .i64? then fill_prim_const(Int64, dt, len, sc.as_i64, pool)
           when .f32? then fill_prim_const(Float32, dt, len, sc.f32_val, pool)
           when .f64? then fill_prim_const(Float64, dt, len, sc.f64_val, pool)
-          when .f16? then fill_prim_const(Float32, Arrow::DataType.float32, len, f16_to_f32(sc.u64_val.to_u16!), pool)
+          when .f16? then fill_prim_const(Arrow::Float16, dt, len, Arrow::Float16.from_bits(sc.as_u64.to_u16!), pool)
           else            raise UnsupportedError.new("Unsupported constant PType #{pt}")
           end
         when .decimal?
           unscaled = case sc.kind
-                     when .bytes?   then decode_signed_le_i128(sc.bytes_val)
-                     when .int64?   then sc.i64_val.to_i128
-                     when .u_int64? then sc.u64_val.to_i128
-                     else                0_i128
+                     when .bytes?   then decode_signed_le_i256(sc.bytes_val)
+                     when .int64?   then sc.as_i64.to_i128
+                     when .u_int64? then sc.as_u64.to_i128
+                     else                raise Error.new("Vortex Decimal constant holds a #{sc.kind} scalar")
                      end
-          buf = Arrow::AlignedBuffer.allocate(len.to_i64 * 16_i64, pool: pool, zero: false)
-          ptr = buf.as_ptr(Int128)
-          len.times { |i| ptr[i] = unscaled }
-          Arrow::Decimal128Array.new(buf, len, nil, dt)
-        when .list?, .fixed_size_list?
-          elem_dt = stor.element_dtype || DType.primitive(PType::I64, true)
-          el_count = sc.list_val.size
-          lb = Arrow::ListArrayBuilder.new(len, pool: pool)
-          sub_arrays = [] of Arrow::ColumnArray
-          begin
-            len.times { lb.append_list(el_count) }
-            if el_count == 0
-              vals = build_empty_array(elem_dt, pool)
-              lb.finish(vals, dt)
-            else
-              # Build one slice of `el_count` items repeated `len` times
-              parts = [] of Arrow::ColumnArray
-              begin
-                sc.list_val.each do |el_sc|
-                  parts << decode_constant_from_scalar(el_sc, elem_dt, 1, pool)
-                end
-                one_row = Arrow::Kernels.concat_arrays(parts, pool)
-                parts.each(&.release)
-                parts.clear
-                repeated = Array(Arrow::ColumnArray).new(len) { one_row }
-                vals = Arrow::Kernels.concat_arrays(repeated, pool)
-                one_row.release
-                lb.finish(vals, dt)
-              rescue ex
-                parts.each(&.release)
-                raise ex
-              end
-            end
-          rescue ex
-            lb.release
-            raise ex
+          build_decimals(dt, len, nil, pool) { unscaled }
+        when .fixed_size_binary?
+          width = dt.fixed_byte_width
+          raise Error.new("Vortex #{stor.tag} constant holds a #{sc.kind} scalar") unless sc.kind.bytes? && sc.bytes_val.size == width
+          buf = fill_buffer(UInt8, len, pool, width: width) do |dst|
+            len.times { |i| (dst + i.to_i64 * width).copy_from(sc.bytes_val.to_unsafe, width) }
           end
+          Arrow::FixedSizeBinaryArray.new(buf, len, nil, dt)
+        when .map?
+          map_from_list(decode_constant_from_scalar(sc, map_list_dtype(stor), len, pool), stor)
+        when .variant?
+          decode_constant_variant(sc, dtype, len, pool)
+        when .union?
+          decode_constant_union(sc, dtype, len, pool)
+        when .list?, .fixed_size_list?
+          elem_dt = stor.element_dtype.not_nil!
+          if stor.tag.fixed_size_list? && sc.list_val.size != dt.fixed_list_size
+            raise Error.new("Vortex constant holds #{sc.list_val.size} items for lists of #{dt.fixed_list_size}")
+          end
+          repeat_list(sc.list_val, elem_dt, dt, len, pool)
         when .struct?
           decoded_fields = [] of Arrow::ColumnArray
           begin
@@ -3393,73 +4498,124 @@ module Arrow
       end
 
       private def fill_prim_const(t : T.class, dt : Arrow::DataType, len : Int32, val : T, pool : Arrow::MemoryPool) : Arrow::PrimitiveArray(T) forall T
-        buf = Arrow::AlignedBuffer.allocate(len * sizeof(T), pool: pool, zero: false)
+        buf = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
         ptr = buf.as_ptr(T)
         len.times { |i| ptr[i] = val }
         Arrow::PrimitiveArray(T).new(buf, len, nil, dt)
       end
 
+      # An array of `len` lists holding the same `items`.
+      private def repeat_list(items : Array(VortexScalar), elem_dt : DType, dt : Arrow::DataType, len : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+        size = items.size
+        raise Error.new("Vortex constant of #{len} lists has too many items") if size.to_i64 * len > Int32::MAX
+        with_children do |owned|
+          if size == 0
+            owned << (values = build_empty_array(elem_dt, pool))
+          else
+            items.each { |item| owned << decode_constant_from_scalar(item, elem_dt, 1, pool) }
+            owned << (row = Arrow::Kernels.concat_arrays(owned.dup, pool))
+            sel = Arrow::SelectionVector.new(fill_buffer(UInt32, size * len, pool) { |dst| (size * len).times { |i| dst[i] = (i % size).to_u32 } }, size * len)
+            begin
+              owned << (values = Arrow::Kernels.take(row, sel, pool))
+            ensure
+              sel.release
+            end
+          end
+          next Arrow::FixedSizeListArray.new(values.retain, size, len, nil, dt) if dt.fixed_size_list?
+          offsets = fill_buffer(Int32, len + 1, pool) { |dst| (len + 1).times { |i| dst[i] = i * size } }
+          Arrow::ListArray.new(offsets, values.retain, len, nil, 0, dt)
+        end
+      end
+
+      # An array of `len` views of the same bytes.
+      private def repeat_bytes(kind : A.class, bytes : Bytes, len : Int32, pool : Arrow::MemoryPool) : A forall A
+        data = [] of Arrow::AlignedBuffer
+        if bytes.size <= Arrow::StringView::INLINE_MAX_LEN
+          view = Arrow::StringView.make_inline(bytes.to_unsafe, bytes.size)
+        else
+          view = Arrow::StringView.make_outline(bytes.to_unsafe, bytes.size, 0, 0)
+          data << fill_buffer(UInt8, bytes.size, pool) { |dst| bytes.copy_to(dst, bytes.size) }
+        end
+        begin
+          views = fill_buffer(Arrow::StringView, len, pool) { |dst| len.times { |i| dst[i] = view } }
+        rescue ex
+          data.each(&.release)
+          raise ex
+        end
+        A.new(views, data, len, nil)
+      end
+
+      # Builds an array of nulls, taking ownership of `validity`.
       private def build_all_null_array(stor : DType, dt : Arrow::DataType, len : Int32, validity : Arrow::ValidityBitmap?, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+        null_array(stor, dt, len, validity, pool)
+      rescue ex
+        validity.try(&.release)
+        raise ex
+      end
+
+      private def null_array(stor : DType, dt : Arrow::DataType, len : Int32, validity : Arrow::ValidityBitmap?, pool : Arrow::MemoryPool) : Arrow::ColumnArray
         case stor.tag
         when .bool?
           words = Arrow::ValidityBitmap.words_for_bits(len)
-          vbuf = Arrow::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
+          vbuf = Arrow::AlignedBuffer.allocate(words.to_i64 * 8, pool: pool, zero: true)
           Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(vbuf, 0, len), validity, len)
         when .null?
           validity.try(&.release)
           Arrow::NullColumnArray.new(len)
+        when .fixed_size_binary?
+          Arrow::FixedSizeBinaryArray.new(fill_buffer(UInt8, len, pool, zero: true, width: dt.fixed_byte_width) { }, len, validity, dt)
+        when .map?
+          list_dt = map_list_dtype(stor)
+          map_from_list(null_array(list_dt, list_dt.to_data_type, len, validity, pool), stor)
+        when .union?
+          union = unselected_union(stor, len, pool)
+          validity.try(&.release)
+          union
+        when .variant?
+          fields = stor.variant_fields
+          as_struct = DType.struct(fields.map(&.first), fields.map(&.last.as_nullable), true)
+          null_array(as_struct, dt, len, validity, pool)
         when .utf8?
-          builder = Arrow::Utf8ViewArrayBuilder.new(len, pool: pool)
-          begin
-            len.times { builder.append_null }
-            validity.try(&.release)
-            builder.finish
-          rescue ex
-            validity.try(&.release)
-            builder.release
-            raise ex
-          end
+          views = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(Arrow::StringView), pool: pool, zero: true)
+          Arrow::Utf8ViewArray.new(views, [] of Arrow::AlignedBuffer, len, validity)
         when .binary?
-          builder = Arrow::BinaryViewArrayBuilder.new(len, pool: pool)
-          begin
-            len.times { builder.append_null }
-            validity.try(&.release)
-            builder.finish
-          rescue ex
-            validity.try(&.release)
-            builder.release
-            raise ex
-          end
+          views = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(Arrow::StringView), pool: pool, zero: true)
+          Arrow::BinaryViewArray.new(views, [] of Arrow::AlignedBuffer, len, validity)
         when .primitive?
-          build_primitive_from_raw(stor.ptype.not_nil!, dt, Bytes.empty, len, validity, pool)
+          array = build_primitive_from_raw(stor.ptype.not_nil!, dt, nil, len, validity.try(&.retain), pool)
+          validity.try(&.release)
+          array
         when .decimal?
-          buf = Arrow::AlignedBuffer.allocate(len.to_i64 * 16_i64, pool: pool, zero: true)
-          begin
-            Arrow::Decimal128Array.new(buf, len, validity, dt)
+          if dt.kind.decimal256?
+            Arrow::Int256Array.new(fill_buffer(Arrow::Int256, len, pool, zero: true) { }, len, validity, dt)
+          else
+            Arrow::Decimal128Array.new(fill_buffer(Int128, len, pool, zero: true) { }, len, validity, dt)
+          end
+        when .fixed_size_list?
+          elements = decode_unselected(stor.element_dtype.not_nil!, fixed_list_elements(len, dt.fixed_list_size), pool)
+          Arrow::FixedSizeListArray.new(elements, dt.fixed_list_size, len, validity, dt)
+        when .list?
+          elem_dt = stor.element_dtype || DType.primitive(PType::I64, true)
+          obuf = Arrow::AlignedBuffer.allocate((len.to_i64 + 1) * 4, pool: pool, zero: true)
+          vals = begin
+            build_empty_array(elem_dt, pool)
           rescue ex
-            buf.release
-            validity.try(&.release)
+            obuf.release
             raise ex
           end
-        when .list?, .fixed_size_list?
-          elem_dt = stor.element_dtype || DType.primitive(PType::I64, true)
-          obuf = Arrow::AlignedBuffer.allocate((len + 1) * 4, pool: pool, zero: true)
-          vals = build_empty_array(elem_dt, pool)
           Arrow::ListArray.new(obuf, vals, len, validity, 0, dt)
         when .struct?
           decoded = [] of Arrow::ColumnArray
           begin
             stor.field_dtypes.each do |fdt|
-              decoded << decode_constant_from_scalar(VortexScalar.null, fdt, len, pool)
+              decoded << decode_unselected(fdt, len, pool)
             end
             Arrow::StructArray.new(stor.field_names.dup, decoded, len, validity, dt)
           rescue ex
             decoded.each(&.release)
-            validity.try(&.release)
             raise ex
           end
         else
-          validity.try(&.release)
           raise UnsupportedError.new("Cannot build all-null array for #{stor.tag}")
         end
       end
@@ -3487,21 +4643,34 @@ module Arrow
         end
         validity = decode_validity_child(children[0]?, len, registry, all_buffers, pool)
         raw = node_bufs[0]? || Bytes.empty
-        words = Arrow::ValidityBitmap.words_for_bits(len)
-        vbuf = Arrow::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
-        if bit_offset == 0
-          take = Math.min((len + 7) // 8, raw.size)
-          raw[0, take].copy_to(vbuf.to_slice[0, take]) if take > 0
-        else
-          dst = vbuf.data_ptr
-          len.times do |i|
-            src_bit = i + bit_offset
-            if ((raw[src_bit >> 3] >> (src_bit & 7)) & 1_u8) != 0_u8
-              dst[i >> 3] |= (1_u8 << (i & 7))
+        if raw.size.to_i64 * 8 < bit_offset.to_i64 + len
+          validity.try(&.release)
+          raise Error.new("Vortex bool buffer holds #{raw.size} bytes, needs #{bit_offset.to_i64 + len} bits")
+        end
+        boolean_array(len, validity, pool) do |dst|
+          if bit_offset == 0
+            raw.to_unsafe.copy_to(dst, Math.min((len + 7) // 8, raw.size))
+          else
+            len.times do |i|
+              src_bit = i + bit_offset
+              if ((raw[src_bit >> 3] >> (src_bit & 7)) & 1_u8) != 0_u8
+                dst[i >> 3] |= (1_u8 << (i & 7))
+              end
             end
           end
         end
-        Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(vbuf, 0, len), validity, len)
+      end
+
+      # A boolean array of the bits that the block sets in a zeroed buffer. Takes ownership of
+      # `validity`.
+      private def boolean_array(len : Int32, validity : Arrow::ValidityBitmap?, pool : Arrow::MemoryPool, & : Pointer(UInt8) ->) : Arrow::BooleanArray
+        begin
+          bits = fill_buffer(UInt8, Arrow::ValidityBitmap.words_for_bits(len) * 8, pool, zero: true) { |dst| yield dst }
+        rescue ex
+          validity.try(&.release)
+          raise ex
+        end
+        Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(bits, 0, len), validity, len)
       end
 
       private def decode_bytebool(
@@ -3513,17 +4682,20 @@ module Arrow
         all_buffers : Array(Bytes),
         pool : Arrow::MemoryPool,
       ) : Arrow::BooleanArray
-        validity = decode_validity_child(children[0]?, len, registry, all_buffers, pool)
         raw = node_bufs[0]? || Bytes.empty
-        words = Arrow::ValidityBitmap.words_for_bits(len)
-        vbuf = Arrow::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
-        dst = vbuf.data_ptr
-        len.times do |i|
-          if i < raw.size && raw[i] != 0_u8
-            dst[i >> 3] |= (1_u8 << (i & 7))
-          end
+        require_bytes(raw, len.to_i64, "bytebool")
+        validity = decode_validity_child(children[0]?, len, registry, all_buffers, pool)
+        boolean_array(len, validity, pool) do |dst|
+          len.times { |i| dst[i >> 3] |= (1_u8 << (i & 7)) if raw[i] != 0_u8 }
         end
-        Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(vbuf, 0, len), validity, len)
+      end
+
+      # Returns a builder for `rows` strings. Releases `owned` if there is no memory for it.
+      private def views_builder(rows : Int32, pool : Arrow::MemoryPool, *owned) : Arrow::Utf8ViewArrayBuilder
+        Arrow::Utf8ViewArrayBuilder.new(rows, pool: pool)
+      rescue ex
+        owned.each { |handle| handle.try(&.release) }
+        raise ex
       end
 
       private def decode_varbinview(
@@ -3549,7 +4721,7 @@ module Arrow
         views = node_bufs.last? || Bytes.empty
         data_bufs = node_bufs.size > 1 ? node_bufs[0...-1] : [] of Bytes
 
-        builder = Arrow::Utf8ViewArrayBuilder.new(out_len, pool: pool)
+        builder = views_builder(out_len, pool, validity)
         begin
           out_len.times do |k|
             i = start_row + k
@@ -3592,7 +4764,7 @@ module Arrow
         views = node_bufs.last? || Bytes.empty
         data_bufs = node_bufs.size > 1 ? node_bufs[0...-1] : [] of Bytes
 
-        builder = Arrow::Utf8ViewArrayBuilder.new(row_indices.size, pool: pool)
+        builder = views_builder(row_indices.size, pool, validity)
         begin
           row_indices.each do |idx_u32|
             i = idx_u32.to_i32
@@ -3641,9 +4813,14 @@ module Arrow
           end
         end
         offs_col = decode_node(children[0], DType.primitive(offsets_ptype, false), len + 1, registry, all_buffers, pool)
-        validity = decode_validity_child(children[1]?, len, registry, all_buffers, pool)
+        validity = begin
+          decode_validity_child(children[1]?, len, registry, all_buffers, pool)
+        rescue ex
+          offs_col.release
+          raise ex
+        end
         data = node_bufs[0]? || Bytes.empty
-        builder = Arrow::Utf8ViewArrayBuilder.new(len, pool: pool)
+        builder = views_builder(len, pool, validity, offs_col)
         begin
           len.times do |i|
             if validity && validity.null?(i)
@@ -3651,7 +4828,7 @@ module Arrow
             else
               s = read_int_at(offs_col, i).to_i32
               e = read_int_at(offs_col, i + 1).to_i32
-              builder.append_bytes(e > s ? data[s, e - s] : Bytes.empty)
+              builder.append_bytes(data[s, e - s])
             end
           end
           validity.try(&.release)
@@ -3675,6 +4852,7 @@ module Arrow
       ) : Arrow::StructArray
         nfields = dtype.field_dtypes.size
         has_val = children.size == nfields + 1
+        raise Error.new("Vortex struct has #{children.size} children for #{nfields} fields") unless has_val || children.size == nfields
         validity = has_val ? decode_validity_child(children[0], len, registry, all_buffers, pool) : nil
         field_nodes = has_val ? children[1..] : children
         decoded = [] of Arrow::ColumnArray
@@ -3710,21 +4888,24 @@ module Arrow
           end
         end
         elem_dt = dtype.element_dtype || DType.primitive(PType::I64, true)
-        elems = decode_node(children[0], elem_dt, elements_len, registry, all_buffers, pool)
-        offs_raw = decode_node(children[1], DType.primitive(offset_ptype, false), len + 1, registry, all_buffers, pool)
-        validity = decode_validity_child(children[2]?, len, registry, all_buffers, pool)
-
-        begin
-          off_buf = Arrow::AlignedBuffer.allocate((len + 1) * 4, pool: pool, zero: false)
-          dst = off_buf.as_ptr(Int32)
-          (len + 1).times { |i| dst[i] = read_int_at(offs_raw, i).to_i32 }
-          offs_raw.release
-          Arrow::ListArray.new(off_buf, elems, len, validity, 0, dtype.to_data_type)
-        rescue ex
-          elems.release
-          offs_raw.release
-          validity.try(&.release)
-          raise ex
+        with_children do |owned|
+          owned << (elems = decode_node(children[0], elem_dt, elements_len, registry, all_buffers, pool))
+          owned << (offs_raw = decode_node(children[1], DType.primitive(offset_ptype, false), len + 1, registry, all_buffers, pool))
+          off_buf = fill_buffer(Int32, len + 1, pool) do |dst|
+            prev = 0
+            (len + 1).times do |i|
+              off = read_int_at(offs_raw, i).to_i32
+              raise Error.new("Vortex list offset #{off} out of order or beyond #{elements_len} elements") if off < prev || off > elements_len
+              dst[i] = prev = off
+            end
+          end
+          validity = begin
+            decode_validity_child(children[2]?, len, registry, all_buffers, pool)
+          rescue ex
+            off_buf.release
+            raise ex
+          end
+          Arrow::ListArray.new(off_buf, elems.retain, len, validity, 0, dtype.to_data_type)
         end
       end
 
@@ -3750,44 +4931,74 @@ module Arrow
           end
         end
         elem_dt = dtype.element_dtype || DType.primitive(PType::I64, true)
-        elems = decode_node(children[0], elem_dt, elements_len, registry, all_buffers, pool)
-        offs = decode_node(children[1], DType.primitive(offset_ptype, false), len, registry, all_buffers, pool)
-        sizes = decode_node(children[2], DType.primitive(size_ptype, false), len, registry, all_buffers, pool)
-        validity = decode_validity_child(children[3]?, len, registry, all_buffers, pool)
-
-        # Materialize contiguous ListArray via SelectionVector gather into `elems`
-        gather_idxs = [] of UInt32
-        lb = Arrow::ListArrayBuilder.new(len, pool: pool)
-        begin
-          len.times do |i|
-            if validity && validity.null?(i)
-              lb.append_null
-            else
-              o = read_int_at(offs, i).to_i32
-              sz = read_int_at(sizes, i).to_i32
-              sz.times { |k| gather_idxs << (o + k).to_u32 }
-              lb.append_list(sz)
-            end
+        with_children do |owned|
+          owned << (elems = decode_node(children[0], elem_dt, elements_len, registry, all_buffers, pool))
+          owned << (offs = decode_node(children[1], DType.primitive(offset_ptype, false), len, registry, all_buffers, pool))
+          owned << (sizes = decode_node(children[2], DType.primitive(size_ptype, false), len, registry, all_buffers, pool))
+          validity = decode_validity_child(children[3]?, len, registry, all_buffers, pool)
+          ends : Arrow::AlignedBuffer? = nil
+          values : Arrow::ColumnArray? = nil
+          begin
+            ends = Arrow::AlignedBuffer.allocate((len.to_i64 + 1) * 4, pool: pool, zero: false)
+            in_order = listview_ends(offs, sizes, validity, len, elements_len, ends.as_ptr(Int32))
+            values = in_order ? elems.retain : gather_listview(elems, offs, ends.as_ptr(Int32), len, pool)
+            Arrow::ListArray.new(ends, values, len, validity, 0, dtype.to_data_type)
+          rescue ex
+            values.try(&.release)
+            ends.try(&.release)
+            validity.try(&.release)
+            raise ex
           end
-          flat_vals = if gather_idxs.empty?
-                        build_empty_array(elem_dt, pool)
-                      else
-                        sel = Arrow::SelectionVector.from_indices(gather_idxs, pool: pool)
-                        begin
-                          Arrow::Kernels.take(elems, sel, pool)
-                        ensure
-                          sel.release
-                        end
-                      end
-          lb.finish(flat_vals, dtype.to_data_type)
-        rescue ex
-          lb.release
-          raise ex
+        end
+      end
+
+      # Checks all lists and writes the offsets they have once they follow each other. Returns
+      # whether they do so already.
+      private def listview_ends(
+        offs : Arrow::ColumnArray,
+        sizes : Arrow::ColumnArray,
+        validity : Arrow::ValidityBitmap?,
+        len : Int32,
+        elements_len : Int32,
+        ends : Pointer(Int32),
+      ) : Bool
+        total = 0_i64
+        in_order = true
+        ends[0] = 0
+        len.times do |i|
+          unless validity && validity.null?(i)
+            from = read_int_at(offs, i)
+            size = read_int_at(sizes, i)
+            unless 0 <= from <= elements_len && 0 <= size <= elements_len - from
+              raise Error.new("Vortex listview [#{from}, +#{size}) out of bounds for #{elements_len} elements")
+            end
+            in_order = false if from != total && size > 0
+            total += size
+            raise Error.new("Vortex listview has more than #{Int32::MAX} elements") if total > Int32::MAX
+          end
+          ends[i + 1] = total.to_i32
+        end
+        in_order && total == elements_len
+      end
+
+      # Copies the elements of all lists in the order of the lists.
+      private def gather_listview(elems : Arrow::ColumnArray, offs : Arrow::ColumnArray, ends : Pointer(Int32), len : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+        total = ends[len]
+        return elems.slice(0, 0) if total == 0
+        picks = Arrow::AlignedBuffer.allocate(total.to_i64 * 4, pool: pool, zero: false)
+        ptr = picks.as_ptr(UInt32)
+        len.times do |i|
+          size = ends[i + 1] - ends[i]
+          next if size == 0
+          from = read_int_at(offs, i).to_u32!
+          target = ptr + ends[i]
+          size.times { |k| target[k] = from &+ k }
+        end
+        sel = Arrow::SelectionVector.new(picks, total)
+        begin
+          Arrow::Kernels.take(elems, sel, pool)
         ensure
-          elems.release
-          offs.release
-          sizes.release
-          validity.try(&.release)
+          sel.release
         end
       end
 
@@ -3798,15 +5009,21 @@ module Arrow
         registry : EncodingRegistry,
         all_buffers : Array(Bytes),
         pool : Arrow::MemoryPool,
-      ) : Arrow::ListArray
-        list_sz = dtype.fixed_list_size.to_i32
-        elem_dt = dtype.element_dtype || DType.primitive(PType::I64, true)
-        elems = decode_node(children[0], elem_dt, len * list_sz, registry, all_buffers, pool)
-        validity = decode_validity_child(children[1]?, len, registry, all_buffers, pool)
-        off_buf = Arrow::AlignedBuffer.allocate((len + 1) * 4, pool: pool, zero: false)
-        dst = off_buf.as_ptr(Int32)
-        (len + 1).times { |i| dst[i] = i * list_sz }
-        Arrow::ListArray.new(off_buf, elems, len, validity, 0, dtype.to_data_type)
+      ) : Arrow::ColumnArray
+        dt = dtype.storage_dtype.to_data_type
+        raise Error.new("#{ENC_FIXED_SIZE_LIST} cannot hold #{dtype.tag}") unless dt.fixed_size_list?
+        size = dt.fixed_list_size
+        with_children do |owned|
+          owned << (elems = decode_node(children[0], dtype.storage_dtype.element_dtype.not_nil!, fixed_list_elements(len, size), registry, all_buffers, pool))
+          validity = decode_validity_child(children[1]?, len, registry, all_buffers, pool)
+          Arrow::FixedSizeListArray.new(elems.retain, size, len, validity, dt)
+        end
+      end
+
+      private def fixed_list_elements(len : Int32, size : Int32) : Int32
+        total = len.to_i64 * size
+        raise UnsupportedError.new("#{len} fixed-size lists of #{size} elements exceed #{Int32::MAX} elements") if total > Int32::MAX
+        total.to_i32
       end
 
       private def decode_ext(
@@ -3830,7 +5047,14 @@ module Arrow
         pool : Arrow::MemoryPool,
       ) : Arrow::ColumnArray
         inner = decode_node(children[0], dtype.with_nullability(false), len, registry, all_buffers, pool)
-        mask_val = decode_validity_child(children[1]?, len, registry, all_buffers, pool)
+        mask_val = begin
+          decode_validity_child(children[1]?, len, registry, all_buffers, pool)
+        rescue ex
+          inner.release
+          raise ex
+        end
+        # The type of a union depends on whether it has nulls.
+        inner = relabel(inner, dtype.to_data_type) if inner.is_a?(Arrow::UnionArray)
         return inner unless mask_val
         attach_validity(inner, mask_val, pool)
       end
@@ -3847,11 +5071,15 @@ module Arrow
         return build_empty_array(dtype, pool) if children.empty?
         # Children[0] in chunked array is chunk_offsets (UInt64) or children are chunks directly;
         # in Vortex 0.76 ChunkedArray: children[0] = chunk_offsets (U64, len = nchunks + 1), children[1..] = chunks!
-        if children.size >= 2
+        # (an array without chunks has only the offsets child).
+        if children.size == 1 && len == 0
+          build_empty_array(dtype, pool)
+        elsif children.size >= 2
           nchunks = children.size - 1
           offs = decode_node(children[0], DType.primitive(PType::U64, false), nchunks + 1, registry, all_buffers, pool)
           parts = [] of Arrow::ColumnArray
           begin
+            raise Error.new("Vortex chunk offsets do not cover #{len} rows") if read_int_at(offs, 0) != 0 || read_int_at(offs, nchunks) != len
             nchunks.times do |i|
               s = read_int_at(offs, i).to_i32
               e = read_int_at(offs, i + 1).to_i32
@@ -3919,7 +5147,7 @@ module Arrow
           if preserve_dictionary && vals.is_a?(Arrow::Utf8ViewArray)
             build_dictionary_array(taken_codes, vals, row_indices.size, pool)
           else
-            gather_dict(taken_codes, vals, dtype.to_data_type, row_indices.size, pool)
+            gather_dict(taken_codes, vals, dtype, row_indices.size, pool)
           end
         ensure
           taken_codes.release
@@ -3994,7 +5222,7 @@ module Arrow
           if preserve_dictionary && vals.is_a?(Arrow::Utf8ViewArray)
             build_dictionary_array(codes, vals, out_len, pool)
           else
-            gather_dict(codes, vals, dtype.to_data_type, out_len, pool)
+            gather_dict(codes, vals, dtype, out_len, pool)
           end
         ensure
           codes.release
@@ -4016,14 +5244,9 @@ module Arrow
         codes_has_null = codes.null_count > 0
         vals_has_null = vals.null_count > 0
 
-        if !vals_has_null
-          out_validity : Arrow::ValidityBitmap? = nil
-          if codes_has_null
-            if cv = codes.validity
-              out_validity = len < codes.length ? cv.slice(0, len) : cv.retain
-            end
-          end
-
+        check_codes(codes, len, vals.length)
+        # Null slots may hold arbitrary codes: zero them unless the dictionary can index anything.
+        if !vals_has_null && !codes_has_null
           keys_arr : Arrow::Int32Array? = nil
           begin
             if codes.is_a?(Arrow::Int32Array)
@@ -4042,24 +5265,29 @@ module Arrow
                 raise ex
               end
             end
-            return Arrow::DictionaryArray.new(keys_arr.not_nil!, vals.retain, out_validity)
+            return Arrow::DictionaryArray.new(keys_arr.not_nil!, vals.retain, nil)
           rescue ex
             keys_arr.try(&.release)
-            out_validity.try(&.release)
             raise ex
           end
         end
 
-        # Dictionary values themselves contain nulls: combine codes + vals nullability
+        # Combine codes + vals nullability
         # into a single output validity bitmap and zero out null keys.
         kbuf = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(Int32), pool: pool, zero: false)
-        vb = Arrow::ValidityBitmapBuilder.new(len, pool: pool)
+        vb = begin
+          Arrow::ValidityBitmapBuilder.new(len, pool: pool)
+        rescue ex
+          kbuf.release
+          raise ex
+        end
         begin
           kptr = kbuf.as_ptr(Int32)
-          fill_i32_values(codes, kptr, len) if len > 0
           i = 0
           while i < len
-            if (codes_has_null && codes.null?(i)) || vals.null?(kptr[i])
+            null_code = codes_has_null && codes.null?(i)
+            kptr[i] = read_int_at(codes, i).to_i32 unless null_code
+            if null_code || vals.null?(kptr[i])
               kptr[i] = 0_i32
               vb.append(false)
             else
@@ -4077,6 +5305,20 @@ module Arrow
         end
       end
 
+      # Like the overload for an Arrow type, for dictionaries that may lack values: all rows are
+      # null then.
+      def gather_dict(
+        codes : Arrow::ColumnArray,
+        vals : Arrow::ColumnArray,
+        dtype : DType,
+        len : Int32,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::ColumnArray
+        return gather_dict(codes, vals, dtype.to_data_type, len, pool) if vals.length > 0 || len == 0
+        check_codes(codes, len, 0)
+        decode_constant_from_scalar(VortexScalar.null, dtype, len, pool)
+      end
+
       # Materializes a dictionary-encoded column by gathering `vals` at indices given
       # by `codes`, preserving combined null validity across `len` output rows.
       def gather_dict(
@@ -4086,6 +5328,7 @@ module Arrow
         len : Int32,
         pool : Arrow::MemoryPool,
       ) : Arrow::ColumnArray
+        check_codes(codes, len, vals.length)
         case vals
         when Arrow::Utf8ViewArray
           gather_dict_utf8(codes, vals, len, pool)
@@ -4099,9 +5342,19 @@ module Arrow
           gather_dict_prim(codes, vals, Int32, dt, len, pool)
         when Arrow::Float64Array
           gather_dict_prim(codes, vals, Float64, dt, len, pool)
+        when Arrow::Float32Array
+          gather_dict_prim(codes, vals, Float32, dt, len, pool)
+        when Arrow::UInt16Array
+          gather_dict_prim(codes, vals, UInt16, dt, len, pool)
+        when Arrow::Int16Array
+          gather_dict_prim(codes, vals, Int16, dt, len, pool)
+        when Arrow::UInt8Array
+          gather_dict_prim(codes, vals, UInt8, dt, len, pool)
+        when Arrow::Int8Array
+          gather_dict_prim(codes, vals, Int8, dt, len, pool)
         else
           # General gather via SelectionVector + combined validity
-          sel_buf = Arrow::AlignedBuffer.allocate(len * sizeof(UInt32), pool)
+          sel_buf = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(UInt32), pool)
           sel_ptr = sel_buf.as_ptr(UInt32)
           fill_u32_codes(codes, sel_ptr, len)
           sel = Arrow::SelectionVector.new(sel_buf, len)
@@ -4112,13 +5365,15 @@ module Arrow
           end
           return taken unless codes.null_count > 0
 
-          vb = Arrow::ValidityBitmapBuilder.new(len, pool: pool)
-          len.times do |i|
-            valid = !codes.null?(i) && !taken.null?(i)
-            vb.append(valid)
+          begin
+            bits = fill_buffer(UInt8, Arrow::ValidityBitmap.words_for_bits(len) * 8, pool, zero: true) do |dst|
+              len.times { |i| dst[i >> 3] |= (1_u8 << (i & 7)) unless codes.null?(i) || taken.null?(i) }
+            end
+          rescue ex
+            taken.release
+            raise ex
           end
-          comb = vb.finish
-          attach_validity(taken, comb, pool)
+          attach_validity(taken, Arrow::ValidityBitmap.new(bits, 0, len), pool)
         end
       end
 
@@ -4157,15 +5412,30 @@ module Arrow
           return nil
         end
 
-        out_views = Arrow::AlignedBuffer.allocate(out_len.to_i64 * sizeof(Arrow::StringView), pool: pool, zero: false)
+        out_views = begin
+          Arrow::AlignedBuffer.allocate(out_len.to_i64 * sizeof(Arrow::StringView), pool: pool, zero: false)
+        rescue ex
+          vals_raw.release
+          raise ex
+        end
         begin
           out128 = out_views.data_ptr.as(Pointer(UInt128))
           val128 = vals_raw.views_ptr.as(Pointer(UInt128))
           packed = codes_node.buffers.empty? ? Bytes.empty : all_buffers[codes_node.buffers[0].to_i32]
           eff_off = offset + start_row
+          if out_len > 0
+            last = eff_off + out_len - 1
+            case codes_pt
+            when .u8?  then FastLanes.check_packed(packed, last, bit_width, UInt8)
+            when .u16? then FastLanes.check_packed(packed, last, bit_width, UInt16)
+            else            FastLanes.check_packed(packed, last, bit_width, UInt32)
+            end
+          end
 
           if out_len > 0
+            limit = vals_raw.length
             if bit_width == 0
+              raise Error.new("Vortex dictionary has codes but no values") if limit == 0
               v0 = val128[0]
               out_len.times { |i| out128[i] = v0 }
             else
@@ -4187,6 +5457,7 @@ module Arrow
                   take = Math.min(FastLanes::CHUNK - c_start, out_len - written)
                   dp = out128 + written
                   sp = tp + c_start
+                  check_index_range(sp, take, limit) if bit_width >= 31 || (1 << bit_width) > limit
                   k = 0
                   while k + 4 <= take
                     dp[k] = val128[sp[k].to_i32]
@@ -4215,6 +5486,7 @@ module Arrow
                   take = Math.min(FastLanes::CHUNK - c_start, out_len - written)
                   dp = out128 + written
                   sp = tp16 + c_start
+                  check_index_range(sp, take, limit) if bit_width >= 31 || (1 << bit_width) > limit
                   k = 0
                   while k + 4 <= take
                     dp[k] = val128[sp[k].to_i32]
@@ -4243,6 +5515,7 @@ module Arrow
                   take = Math.min(FastLanes::CHUNK - c_start, out_len - written)
                   dp = out128 + written
                   sp = tp32 + c_start
+                  check_index_range(sp, take, limit) if bit_width >= 31 || (1 << bit_width) > limit
                   k = 0
                   while k + 4 <= take
                     dp[k] = val128[sp[k].to_i32]
@@ -4278,96 +5551,11 @@ module Arrow
         len : Int32,
         pool : Arrow::MemoryPool,
       ) : Arrow::Utf8ViewArray
-        # Zero-copy Arrow Utf8View gather: copy 16-byte StringView structs directly via UInt128
-        # and retain `vals.data_buffers` (0 bytes of string data copied!).
-        out_views = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(Arrow::StringView), pool: pool, zero: false)
-        out_ptr = out_views.as_ptr(Arrow::StringView)
-        v_views = vals.views_ptr
-        codes_no_null = codes.null_count == 0
-        vals_no_null = vals.null_count == 0
-
-        begin
-          if codes_no_null && vals_no_null
-            out128 = out_views.data_ptr.as(Pointer(UInt128))
-            val128 = v_views.as(Pointer(UInt128))
-            case codes
-            when Arrow::UInt8Array
-              cptr = codes.values_ptr
-              i = 0
-              while i + 4 <= len
-                out128[i] = val128[cptr[i].to_i32]
-                out128[i + 1] = val128[cptr[i + 1].to_i32]
-                out128[i + 2] = val128[cptr[i + 2].to_i32]
-                out128[i + 3] = val128[cptr[i + 3].to_i32]
-                i += 4
-              end
-              while i < len
-                out128[i] = val128[cptr[i].to_i32]
-                i += 1
-              end
-            when Arrow::UInt16Array
-              cptr = codes.values_ptr
-              i = 0
-              while i + 4 <= len
-                out128[i] = val128[cptr[i].to_i32]
-                out128[i + 1] = val128[cptr[i + 1].to_i32]
-                out128[i + 2] = val128[cptr[i + 2].to_i32]
-                out128[i + 3] = val128[cptr[i + 3].to_i32]
-                i += 4
-              end
-              while i < len
-                out128[i] = val128[cptr[i].to_i32]
-                i += 1
-              end
-            when Arrow::UInt32Array
-              cptr = codes.values_ptr
-              i = 0
-              while i + 4 <= len
-                out128[i] = val128[cptr[i].to_i32]
-                out128[i + 1] = val128[cptr[i + 1].to_i32]
-                out128[i + 2] = val128[cptr[i + 2].to_i32]
-                out128[i + 3] = val128[cptr[i + 3].to_i32]
-                i += 4
-              end
-              while i < len
-                out128[i] = val128[cptr[i].to_i32]
-                i += 1
-              end
-            when Arrow::UInt64Array
-              cptr = codes.values_ptr
-              len.times { |i| out128[i] = val128[cptr[i].to_i32] }
-            else
-              len.times { |i| out128[i] = val128[read_int_at(codes, i).to_i32] }
-            end
-            return Arrow::Utf8ViewArray.new(out_views, vals.data_buffers.map(&.retain), len, nil)
-          end
-
-          vb = Arrow::ValidityBitmapBuilder.new(len, pool: pool)
-          begin
-            len.times do |i|
-              if !codes_no_null && codes.null?(i)
-                out_ptr[i] = Arrow::StringView.new
-                vb.append(false)
-              else
-                idx = read_int_at(codes, i).to_i32
-                if !vals_no_null && vals.null?(idx)
-                  out_ptr[i] = Arrow::StringView.new
-                  vb.append(false)
-                else
-                  out_ptr[i] = v_views[idx]
-                  vb.append(true)
-                end
-              end
-            end
-            Arrow::Utf8ViewArray.new(out_views, vals.data_buffers.map(&.retain), len, vb.finish)
-          rescue ex
-            vb.release
-            raise ex
-          end
-        rescue ex
-          out_views.release
-          raise ex
-        end
+        # Copies the 16-byte views as integers and shares the string data.
+        views, validity = gather_values(codes, vals, vals.views_ptr.as(Pointer(UInt128)), len, pool)
+        Arrow::Utf8ViewArray.new(views, vals.data_buffers.map(&.retain), len, validity)
+      ensure
+        Arrow.keep_alive(vals)
       end
 
       private def gather_dict_prim(
@@ -4378,61 +5566,99 @@ module Arrow
         len : Int32,
         pool : Arrow::MemoryPool,
       ) : Arrow::PrimitiveArray(T) forall T
-        out_buf = Arrow::AlignedBuffer.allocate(len * sizeof(T), pool)
-        out_ptr = out_buf.as_ptr(T)
-        vptr = vals.values_ptr
-        has_nulls = codes.null_count > 0 || vals.null_count > 0
+        buffer, validity = gather_values(codes, vals, vals.values_ptr, len, pool)
+        Arrow::PrimitiveArray(T).new(buffer, len, validity, dt)
+      ensure
+        Arrow.keep_alive(vals)
+      end
 
+      # Gathers `values[codes[i]]`, the values of `vals`, and which rows are valid. Slots of
+      # null codes hold an arbitrary value.
+      private def gather_values(
+        codes : Arrow::ColumnArray,
+        vals : Arrow::ColumnArray,
+        values : Pointer(X),
+        len : Int32,
+        pool : Arrow::MemoryPool,
+      ) : {Arrow::AlignedBuffer, Arrow::ValidityBitmap?} forall X
+        code_nulls = codes.null_count > 0
+        buffer = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(X), pool: pool, zero: false)
         begin
-          if !has_nulls
+          dst = buffer.as_ptr(X)
+          {% begin %}
             case codes
-            when Arrow::UInt8Array
-              cptr = codes.values_ptr
-              len.times { |i| out_ptr[i] = vptr[cptr[i].to_i32] }
-            when Arrow::UInt16Array
-              cptr = codes.values_ptr
-              len.times { |i| out_ptr[i] = vptr[cptr[i].to_i32] }
-            when Arrow::UInt32Array
-              cptr = codes.values_ptr
-              len.times { |i| out_ptr[i] = vptr[cptr[i].to_i32] }
-            when Arrow::UInt64Array
-              cptr = codes.values_ptr
-              len.times { |i| out_ptr[i] = vptr[cptr[i].to_i32] }
-            when Arrow::Int32Array
-              cptr = codes.values_ptr
-              len.times { |i| out_ptr[i] = vptr[cptr[i]] }
-            else
-              len.times { |i| out_ptr[i] = vptr[read_int_at(codes, i).to_i32] }
-            end
-            return Arrow::PrimitiveArray(T).new(out_buf, len, nil, dt)
-          end
-
-          vb = Arrow::ValidityBitmapBuilder.new(len, pool: pool)
-          begin
-            len.times do |i|
-              if codes.null?(i)
-                out_ptr[i] = T.zero
-                vb.append(false)
-              else
-                idx = read_int_at(codes, i).to_i32
-                if vals.null?(idx)
-                  out_ptr[i] = T.zero
-                  vb.append(false)
+            {% for int in %w[Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64] %}
+              when Arrow::{{int.id}}Array
+                if code_nulls
+                  gather_checked(codes.values_ptr, values, vals.length, dst, len)
                 else
-                  out_ptr[i] = vptr[idx]
-                  vb.append(true)
+                  gather_unchecked(codes.values_ptr, values, dst, len)
                 end
-              end
+            {% end %}
+            else
+              raise UnsupportedError.new("Expected integer array, got #{codes.class}")
             end
-            Arrow::PrimitiveArray(T).new(out_buf, len, vb.finish, dt)
-          rescue ex
-            vb.release
-            raise ex
-          end
+          {% end %}
+          {buffer, gathered_validity(codes, vals, len, pool)}
         rescue ex
-          out_buf.release
+          buffer.release
           raise ex
         end
+      ensure
+        Arrow.keep_alive(buffer, codes)
+      end
+
+      private def gather_unchecked(codes : Pointer(C), values : Pointer(X), dst : Pointer(X), len : Int32) : Nil forall C, X
+        i = 0
+        while i &+ 4 <= len
+          dst[i] = values[codes[i]]
+          dst[i &+ 1] = values[codes[i &+ 1]]
+          dst[i &+ 2] = values[codes[i &+ 2]]
+          dst[i &+ 3] = values[codes[i &+ 3]]
+          i &+= 4
+        end
+        while i < len
+          dst[i] = values[codes[i]]
+          i &+= 1
+        end
+      end
+
+      # Like `gather_unchecked`, but null codes may be out of range.
+      private def gather_checked(codes : Pointer(C), values : Pointer(X), limit : Int32, dst : Pointer(X), len : Int32) : Nil forall C, X
+        return dst.clear(len) if limit == 0
+        limit64 = limit.to_u64
+        len.times do |i|
+          code = codes[i].to_u64!
+          dst[i] = values[code < limit64 ? code : 0_u64]
+        end
+      end
+
+      # Which gathered rows have neither a null code nor a null value.
+      private def gathered_validity(codes : Arrow::ColumnArray, vals : Arrow::ColumnArray, len : Int32, pool : Arrow::MemoryPool) : Arrow::ValidityBitmap?
+        code_validity = codes.validity if codes.null_count > 0
+        return code_validity.try(&.retain) if vals.null_count == 0
+
+        valid = Bytes.new(vals.length) { |i| vals.null?(i) ? 0_u8 : 1_u8 }
+        flags = Bytes.new(len)
+        {% begin %}
+          case codes
+          {% for int in %w[Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64] %}
+            when Arrow::{{int.id}}Array then gather_checked(codes.values_ptr, valid.to_unsafe, valid.size, flags.to_unsafe, len)
+          {% end %}
+          end
+        {% end %}
+        buffer = Arrow::AlignedBuffer.allocate(Arrow::ValidityBitmap.words_for_bits(len).to_i64 * 8, pool: pool, zero: true)
+        words = buffer.as_ptr(UInt64)
+        len.times { |i| words[i >> 6] |= flags.unsafe_fetch(i).to_u64.unsafe_shl(i & 63) }
+        value_validity = Arrow::ValidityBitmap.new(buffer, 0, len)
+        return value_validity unless code_validity
+        begin
+          code_validity.bitwise_and(value_validity, pool)
+        ensure
+          value_validity.release
+        end
+      ensure
+        Arrow.keep_alive(codes)
       end
 
       private def fill_u32_codes(codes : Arrow::ColumnArray, dst : Pointer(UInt32), len : Int32) : Nil
@@ -4456,6 +5682,8 @@ module Arrow
         else
           len.times { |i| dst[i] = codes.null?(i) ? 0_u32 : read_int_at(codes, i).to_u32 }
         end
+      ensure
+        Arrow.keep_alive(codes)
       end
 
       private def decode_runend(
@@ -4479,9 +5707,12 @@ module Arrow
           else        r.skip(w)
           end
         end
-        ends = decode_node(children[0], DType.primitive(ends_ptype, false), num_runs, registry, all_buffers, pool)
-        vals = decode_node(children[1], dtype, num_runs, registry, all_buffers, pool)
-        begin
+        with_children do |owned|
+          owned << (ends = decode_node(children[0], DType.primitive(ends_ptype, false), num_runs, registry, all_buffers, pool))
+          owned << (vals = decode_node(children[1], dtype, num_runs, registry, all_buffers, pool))
+          if len > 0 && (num_runs == 0 || read_u64_at(ends, num_runs - 1) < offset.to_u64 + len.to_u64)
+            raise Error.new("Vortex run ends stop before row #{len}")
+          end
           # Direct off-GC run expansion for common non-null primitive & Utf8View arrays
           # (zero GC Array(UInt32), zero SelectionVector, zero Kernels.take!).
           if vals.null_count == 0
@@ -4507,12 +5738,11 @@ module Arrow
           end
 
           # General fallback using off-GC SelectionVector (no GC Array(UInt32))
-          sel_buf = Arrow::AlignedBuffer.allocate(len * sizeof(UInt32), pool: pool, zero: true)
+          sel_buf = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(UInt32), pool: pool, zero: true)
           sel_ptr = sel_buf.as_ptr(UInt32)
           pos = 0
           num_runs.times do |r_idx|
-            end_pos = read_int_at(ends, r_idx) - offset
-            stop = Math.min(Math.max(end_pos, 0_i64).to_i32, len)
+            stop = run_stop(read_u64_at(ends, r_idx), offset, len)
             u_idx = r_idx.to_u32
             while pos < stop
               sel_ptr[pos] = u_idx
@@ -4526,10 +5756,14 @@ module Arrow
           ensure
             sel.release
           end
-        ensure
-          ends.release
-          vals.release
         end
+      end
+
+      # The row before which a run ends, within the `len` rows from `offset`.
+      @[AlwaysInline]
+      private def run_stop(run_end : UInt64, offset : Int64, len : Int32) : Int32
+        first = offset.to_u64!
+        run_end <= first ? 0 : Math.min(run_end &- first, len.to_u64!).to_i32!
       end
 
       private def expand_runend_prim(
@@ -4542,7 +5776,7 @@ module Arrow
         len : Int32,
         pool : Arrow::MemoryPool,
       ) : Arrow::PrimitiveArray(T) forall T
-        out_buf = Arrow::AlignedBuffer.allocate(len * sizeof(T), pool: pool, zero: false)
+        out_buf = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
         out_ptr = out_buf.as_ptr(T)
         vptr = vals.values_ptr
         pos = 0
@@ -4550,8 +5784,7 @@ module Arrow
         when Arrow::UInt32Array
           eptr = ends.values_ptr
           num_runs.times do |r_idx|
-            end_pos = eptr[r_idx].to_i64 - offset
-            stop = Math.min(Math.max(end_pos, 0_i64).to_i32, len)
+            stop = run_stop(eptr[r_idx].to_u64, offset, len)
             v = vptr[r_idx]
             while pos < stop
               out_ptr[pos] = v
@@ -4562,8 +5795,7 @@ module Arrow
         when Arrow::UInt16Array
           eptr = ends.values_ptr
           num_runs.times do |r_idx|
-            end_pos = eptr[r_idx].to_i64 - offset
-            stop = Math.min(Math.max(end_pos, 0_i64).to_i32, len)
+            stop = run_stop(eptr[r_idx].to_u64, offset, len)
             v = vptr[r_idx]
             while pos < stop
               out_ptr[pos] = v
@@ -4574,8 +5806,7 @@ module Arrow
         when Arrow::UInt64Array
           eptr = ends.values_ptr
           num_runs.times do |r_idx|
-            end_pos = eptr[r_idx].to_i64! - offset
-            stop = Math.min(Math.max(end_pos, 0_i64).to_i32, len)
+            stop = run_stop(eptr[r_idx], offset, len)
             v = vptr[r_idx]
             while pos < stop
               out_ptr[pos] = v
@@ -4585,8 +5816,7 @@ module Arrow
           end
         else
           num_runs.times do |r_idx|
-            end_pos = read_int_at(ends, r_idx) - offset
-            stop = Math.min(Math.max(end_pos, 0_i64).to_i32, len)
+            stop = run_stop(read_u64_at(ends, r_idx), offset, len)
             v = vptr[r_idx]
             while pos < stop
               out_ptr[pos] = v
@@ -4600,6 +5830,8 @@ module Arrow
           pos += 1
         end
         Arrow::PrimitiveArray(T).new(out_buf, len, nil, dt)
+      ensure
+        Arrow.keep_alive(ends, vals)
       end
 
       private def expand_runend_utf8(
@@ -4610,13 +5842,12 @@ module Arrow
         len : Int32,
         pool : Arrow::MemoryPool,
       ) : Arrow::Utf8ViewArray
-        out_views = Arrow::AlignedBuffer.allocate(len * sizeof(Arrow::StringView), pool: pool, zero: false)
+        out_views = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(Arrow::StringView), pool: pool, zero: false)
         out_ptr = out_views.as_ptr(Arrow::StringView)
         v_views = vals.views_ptr
         pos = 0
         num_runs.times do |r_idx|
-          end_pos = read_int_at(ends, r_idx) - offset
-          stop = Math.min(Math.max(end_pos, 0_i64).to_i32, len)
+          stop = run_stop(read_u64_at(ends, r_idx), offset, len)
           sv = v_views[r_idx]
           while pos < stop
             out_ptr[pos] = sv
@@ -4629,6 +5860,8 @@ module Arrow
           pos += 1
         end
         Arrow::Utf8ViewArray.new(out_views, vals.data_buffers.map(&.retain), len, nil)
+      ensure
+        Arrow.keep_alive(vals)
       end
 
       private def decode_sequence(meta : Bytes, dtype : DType, len : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
@@ -4647,10 +5880,11 @@ module Arrow
           end
         end
         pt = dtype.storage_dtype.ptype.not_nil!
+        raise UnsupportedError.new("Unsupported vortex.sequence PType #{pt}") unless pt.integer?
         dt = dtype.to_data_type
         if pt.signed_int?
-          m = mult_sc.i64_val
-          b = base_sc.i64_val &+ (start_row.to_i64 &* m)
+          m = mult_sc.as_i64
+          b = base_sc.as_i64 &+ (start_row.to_i64 &* m)
           case pt
           when .i8?  then fill_seq_signed(Int8, dt, len, b, m, pool)
           when .i16? then fill_seq_signed(Int16, dt, len, b, m, pool)
@@ -4658,8 +5892,8 @@ module Arrow
           else            fill_seq_signed(Int64, dt, len, b, m, pool)
           end
         else
-          m = mult_sc.u64_val
-          b = base_sc.u64_val &+ (start_row.to_u64 &* m)
+          m = mult_sc.as_u64
+          b = base_sc.as_u64 &+ (start_row.to_u64 &* m)
           case pt
           when .u8?  then fill_seq_unsigned(UInt8, dt, len, b, m, pool)
           when .u16? then fill_seq_unsigned(UInt16, dt, len, b, m, pool)
@@ -4681,10 +5915,11 @@ module Arrow
           end
         end
         pt = dtype.storage_dtype.ptype.not_nil!
+        raise UnsupportedError.new("Unsupported vortex.sequence PType #{pt}") unless pt.integer?
         dt = dtype.to_data_type
         if pt.signed_int?
-          b = base_sc.i64_val
-          m = mult_sc.i64_val
+          b = base_sc.as_i64
+          m = mult_sc.as_i64
           case pt
           when .i8?  then fill_seq_rows_signed(Int8, dt, row_indices, b, m, pool)
           when .i16? then fill_seq_rows_signed(Int16, dt, row_indices, b, m, pool)
@@ -4692,8 +5927,8 @@ module Arrow
           else            fill_seq_rows_signed(Int64, dt, row_indices, b, m, pool)
           end
         else
-          b = base_sc.u64_val
-          m = mult_sc.u64_val
+          b = base_sc.as_u64
+          m = mult_sc.as_u64
           case pt
           when .u8?  then fill_seq_rows_unsigned(UInt8, dt, row_indices, b, m, pool)
           when .u16? then fill_seq_rows_unsigned(UInt16, dt, row_indices, b, m, pool)
@@ -4744,7 +5979,7 @@ module Arrow
       end
 
       private def fill_seq_signed(t : T.class, dt : Arrow::DataType, len : Int32, b : Int64, m : Int64, pool : Arrow::MemoryPool) : Arrow::PrimitiveArray(T) forall T
-        buf = Arrow::AlignedBuffer.allocate(len * sizeof(T), pool: pool, zero: false)
+        buf = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
         ptr = buf.as_ptr(T)
         len.times do |i|
           v = b &+ (i.to_i64 &* m)
@@ -4762,7 +5997,7 @@ module Arrow
       end
 
       private def fill_seq_unsigned(t : T.class, dt : Arrow::DataType, len : Int32, b : UInt64, m : UInt64, pool : Arrow::MemoryPool) : Arrow::PrimitiveArray(T) forall T
-        buf = Arrow::AlignedBuffer.allocate(len * sizeof(T), pool: pool, zero: false)
+        buf = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
         ptr = buf.as_ptr(T)
         len.times do |i|
           v = b &+ (i.to_u64 &* m)
@@ -4788,6 +6023,7 @@ module Arrow
         registry : EncodingRegistry,
         all_buffers : Array(Bytes),
         pool : Arrow::MemoryPool,
+        picks : Array(UInt32)? = nil,
       ) : Arrow::ColumnArray
         patches : PatchesMeta? = nil
         r = Proto::Reader.new(meta)
@@ -4799,18 +6035,26 @@ module Arrow
           end
         end
         fill_sc = VortexScalar.from_proto(node_bufs[0]? || Bytes.empty)
-        base = decode_constant_from_scalar(fill_sc, dtype, len, pool)
+        base = decode_constant_from_scalar(fill_sc, dtype, picks.try(&.size) || len, pool)
         p = patches || return base
-        return base if p.len == 0_u64
+        decode_and_apply_patches(base, children, 0, p, dtype, len, registry, all_buffers, pool, picks: picks)
+      end
 
-        p_idxs = decode_node(children[0], DType.primitive(p.indices_ptype, false), p.len.to_i32, registry, all_buffers, pool)
-        p_vals = decode_node(children[1], dtype, p.len.to_i32, registry, all_buffers, pool)
-        begin
-          apply_patches(base, p_idxs, p_vals, p.offset, len, dtype, pool)
-        ensure
-          p_idxs.release
-          p_vals.release
-        end
+      # Adds the integers of `col` times `factor` to `dst`, wrapping around.
+      private def add_scaled(col : Arrow::ColumnArray, factor : Int64, dst : Pointer(Int64), len : Int32) : Nil
+        {% begin %}
+          case col
+          {% for int in %w[Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64] %}
+            when Arrow::{{int.id}}Array
+              src = col.values_ptr
+              len.times { |i| dst[i] = dst[i] &+ src[i].to_i64! &* factor }
+          {% end %}
+          else
+            raise UnsupportedError.new("Expected integer array, got #{col.class}")
+          end
+        {% end %}
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def decode_datetimeparts(
@@ -4821,6 +6065,8 @@ module Arrow
         registry : EncodingRegistry,
         all_buffers : Array(Bytes),
         pool : Arrow::MemoryPool,
+        row_indices : Array(UInt32)? = nil,
+        sel : Arrow::SelectionVector? = nil,
       ) : Arrow::ColumnArray
         days_pt = PType::U8
         secs_pt = PType::U8
@@ -4835,10 +6081,10 @@ module Arrow
           end
         end
 
-        days = decode_node(children[0], DType.primitive(days_pt, dtype.nullable?), len, registry, all_buffers, pool)
-        secs = decode_node(children[1], DType.primitive(secs_pt, false), len, registry, all_buffers, pool)
-        subs = decode_node(children[2], DType.primitive(subs_pt, false), len, registry, all_buffers, pool)
-        begin
+        with_children do |owned|
+          owned << (days = decode_child_rows(children[0], DType.primitive(days_pt, dtype.nullable?), len, registry, all_buffers, pool, row_indices, sel))
+          owned << (secs = decode_child_rows(children[1], DType.primitive(secs_pt, false), len, registry, all_buffers, pool, row_indices, sel))
+          owned << (subs = decode_child_rows(children[2], DType.primitive(subs_pt, false), len, registry, all_buffers, pool, row_indices, sel))
           unit_code = dtype.ext_metadata.size >= 1 ? dtype.ext_metadata[0] : 0_u8
           divisor = case unit_code
                     when 0_u8 then 1_000_000_000_i64 # ns
@@ -4847,24 +6093,17 @@ module Arrow
                     else           1_i64             # s
                     end
 
-          buf = Arrow::AlignedBuffer.allocate(len * 8, pool: pool, zero: false)
-          dst = buf.as_ptr(Int64)
-          len.times do |i|
-            if days.null?(i)
-              dst[i] = 0_i64
-            else
-              d = read_int_at(days, i)
-              s = read_int_at(secs, i)
-              sub = read_int_at(subs, i)
-              dst[i] = d * 86_400_i64 * divisor + s * divisor + sub
-            end
+          # Wraps like the official decoder: the parts of a timestamp near Int64::MIN
+          # overflow in the middle of the sum but not in the result.
+          out_len = row_indices.try(&.size) || len
+          buf = fill_buffer(Int64, out_len, pool) do |dst|
+            dst.clear(out_len)
+            add_scaled(days, 86_400_i64 &* divisor, dst, out_len)
+            add_scaled(secs, divisor, dst, out_len)
+            add_scaled(subs, 1_i64, dst, out_len)
           end
           val = days.validity.try(&.retain)
-          Arrow::Int64Array.new(buf, len, val, dtype.to_data_type)
-        ensure
-          days.release
-          secs.release
-          subs.release
+          Arrow::Int64Array.new(buf, out_len, val, dtype.to_data_type)
         end
       end
 
@@ -4877,6 +6116,7 @@ module Arrow
         pool : Arrow::MemoryPool,
       ) : Arrow::ColumnArray
         pt = dtype.storage_dtype.ptype.not_nil!
+        raise UnsupportedError.new("Unsupported vortex.zigzag PType #{pt}") unless pt.signed_int?
         u_pt = case pt
                when .i8?  then PType::U8
                when .i16? then PType::U16
@@ -4885,7 +6125,6 @@ module Arrow
                end
         enc = decode_node(children[0], DType.primitive(u_pt, dtype.nullable?), len, registry, all_buffers, pool)
         begin
-          val = enc.validity.try(&.retain)
           dt = dtype.to_data_type
           case pt
           when .i8?
@@ -4895,31 +6134,31 @@ module Arrow
               u = read_u64_at(enc, i)
               dst[i] = (((u >> 1).to_i64!) ^ (-(u & 1_u64).to_i64!)).to_i8!
             end
-            Arrow::Int8Array.new(buf, len, val, dt)
+            Arrow::Int8Array.new(buf, len, enc.validity.try(&.retain), dt)
           when .i16?
-            buf = Arrow::AlignedBuffer.allocate(len * 2, pool: pool, zero: false)
+            buf = Arrow::AlignedBuffer.allocate(len.to_i64 * 2, pool: pool, zero: false)
             dst = buf.as_ptr(Int16)
             len.times do |i|
               u = read_u64_at(enc, i)
               dst[i] = (((u >> 1).to_i64!) ^ (-(u & 1_u64).to_i64!)).to_i16!
             end
-            Arrow::Int16Array.new(buf, len, val, dt)
+            Arrow::Int16Array.new(buf, len, enc.validity.try(&.retain), dt)
           when .i32?
-            buf = Arrow::AlignedBuffer.allocate(len * 4, pool: pool, zero: false)
+            buf = Arrow::AlignedBuffer.allocate(len.to_i64 * 4, pool: pool, zero: false)
             dst = buf.as_ptr(Int32)
             len.times do |i|
               u = read_u64_at(enc, i)
               dst[i] = (((u >> 1).to_i64!) ^ (-(u & 1_u64).to_i64!)).to_i32!
             end
-            Arrow::Int32Array.new(buf, len, val, dt)
+            Arrow::Int32Array.new(buf, len, enc.validity.try(&.retain), dt)
           else
-            buf = Arrow::AlignedBuffer.allocate(len * 8, pool: pool, zero: false)
+            buf = Arrow::AlignedBuffer.allocate(len.to_i64 * 8, pool: pool, zero: false)
             dst = buf.as_ptr(Int64)
             len.times do |i|
               u = read_u64_at(enc, i)
               dst[i] = ((u >> 1).to_i64!) ^ (-(u & 1_u64).to_i64!)
             end
-            Arrow::Int64Array.new(buf, len, val, dt)
+            Arrow::Int64Array.new(buf, len, enc.validity.try(&.retain), dt)
           end
         ensure
           enc.release
@@ -4958,39 +6197,13 @@ module Arrow
         else
           children[0]?
         end
-        validity = decode_validity_child(val_child, len, registry, all_buffers, pool)
-
         pt = dtype.storage_dtype.ptype.not_nil!
         packed = node_bufs[0]? || Bytes.empty
+        validity = decode_validity_child(val_child, len, registry, all_buffers, pool)
         arr = unpack_fl_into_array(pt, dtype.to_data_type, packed, bit_width, offset, len, validity, pool)
 
         if p = patches
-          if p.len > 0_u64
-            p_idxs = decode_node(children[0], DType.primitive(p.indices_ptype, false), p.len.to_i32, registry, all_buffers, pool)
-            p_vals = decode_node(children[1], dtype, p.len.to_i32, registry, all_buffers, pool)
-            chunk_offs : Arrow::ColumnArray? = nil
-            if (co_pt = p.chunk_offsets_ptype) && (co_len = p.chunk_offsets_len) && co_len > 0_u64 && children.size >= 3
-              chunk_offs = decode_node(children[2], DType.primitive(co_pt, false), co_len.to_i32, registry, all_buffers, pool)
-            end
-            begin
-              arr = apply_patches(
-                arr,
-                p_idxs,
-                p_vals,
-                p.offset,
-                len,
-                dtype,
-                pool,
-                preserve_validity: true,
-                chunk_offsets: chunk_offs,
-                offset_within_chunk: p.offset_within_chunk,
-              )
-            ensure
-              p_idxs.release
-              p_vals.release
-              chunk_offs.try(&.release)
-            end
-          end
+          arr = decode_and_apply_patches(arr, children, 0, p, dtype, len, registry, all_buffers, pool, preserve_validity: true, chunked: true)
         end
         arr
       end
@@ -5020,7 +6233,9 @@ module Arrow
           end
         end
         return nil if patches && patches.len > 0_u64
+        eff_off = offset + start_row
 
+        pt = dtype.storage_dtype.ptype.not_nil!
         val_child = patches ? children[patches.chunk_offsets_ptype ? 3 : 2]? : children[0]?
         full_val = decode_validity_child(val_child, full_len, registry, all_buffers, pool)
         validity = if v = full_val
@@ -5030,9 +6245,8 @@ module Arrow
                    else
                      nil
                    end
-        pt = dtype.storage_dtype.ptype.not_nil!
         packed = node_bufs[0]? || Bytes.empty
-        unpack_fl_into_array(pt, dtype.to_data_type, packed, bit_width, offset + start_row, out_len, validity, pool)
+        unpack_fl_into_array(pt, dtype.to_data_type, packed, bit_width, eff_off, out_len, validity, pool)
       end
 
       # Sparse O(row_indices.size) FastLanes bitpacked decoder using exact O(1)
@@ -5060,8 +6274,9 @@ module Arrow
           else        r.skip(w)
           end
         end
-        return nil if patches && patches.len > 0_u64
 
+        pt = dtype.storage_dtype.ptype.not_nil!
+        return nil unless pt.integer?
         val_child = patches ? children[patches.chunk_offsets_ptype ? 3 : 2]? : children[0]?
         full_val = decode_validity_child(val_child, full_len, registry, all_buffers, pool)
         validity = if fv = full_val
@@ -5073,10 +6288,9 @@ module Arrow
                    else
                      nil
                    end
-        pt = dtype.storage_dtype.ptype.not_nil!
         dt = dtype.to_data_type
         packed = node_bufs[0]? || Bytes.empty
-        begin
+        arr = begin
           case pt
           when .u8?  then unpack_fl_rows_prim(UInt8, UInt8, dt, packed, bit_width, offset, row_indices, validity, pool)
           when .i8?  then unpack_fl_rows_prim(Int8, UInt8, dt, packed, bit_width, offset, row_indices, validity, pool)
@@ -5092,6 +6306,8 @@ module Arrow
           validity.try(&.release)
           raise ex
         end
+        return arr unless arr && patches
+        decode_and_apply_patches(arr, children, 0, patches, dtype, full_len, registry, all_buffers, pool, preserve_validity: true, chunked: true, picks: row_indices)
       end
 
       private def unpack_fl_rows_prim(
@@ -5106,13 +6322,14 @@ module Arrow
         pool : Arrow::MemoryPool,
       ) : Arrow::PrimitiveArray(T) forall T, UT
         out_len = row_indices.size
-        buf = Arrow::AlignedBuffer.allocate(out_len.to_i64 * sizeof(T), pool: pool, zero: bit_width == 0)
-        if out_len > 0 && bit_width > 0
-          out_ptr = buf.as_ptr(UT)
-          p_ptr = packed.to_unsafe
-          idx_ptr = row_indices.to_unsafe
-          out_len.times do |i|
-            out_ptr[i] = FastLanes.unpack_element(p_ptr, offset + idx_ptr[i].to_i32, bit_width, UT)
+        buf = fill_buffer(UT, out_len, pool, zero: bit_width == 0) do |out_ptr|
+          if out_len > 0 && bit_width > 0
+            FastLanes.check_packed(packed, offset + row_indices.max.to_i32, bit_width, UT)
+            p_ptr = packed.to_unsafe
+            idx_ptr = row_indices.to_unsafe
+            out_len.times do |i|
+              out_ptr[i] = FastLanes.unpack_element(p_ptr, offset + idx_ptr[i].to_i32, bit_width, UT)
+            end
           end
         end
         Arrow::PrimitiveArray(T).new(buf, out_len, validity, dt)
@@ -5141,6 +6358,9 @@ module Arrow
         when .i64? then unpack_fl_prim(Int64, UInt64, dt, packed, bit_width, offset, len, validity, pool)
         else            raise UnsupportedError.new("FastLanes bitpacked unsupported PType #{pt}")
         end
+      rescue ex
+        validity.try(&.release)
+        raise ex
       end
 
       private def unpack_fl_prim(
@@ -5154,6 +6374,7 @@ module Arrow
         validity : Arrow::ValidityBitmap?,
         pool : Arrow::MemoryPool,
       ) : Arrow::PrimitiveArray(T) forall T, UT
+        FastLanes.check_packed(packed, offset + len - 1, bit_width, UT) if len > 0
         buf = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: bit_width == 0)
         if len > 0 && bit_width > 0
           out_ptr = buf.as_ptr(UT)
@@ -5209,7 +6430,12 @@ module Arrow
           end
         end
         return nil if patches && patches.len > 0_u64
+        eff_off = offset + start_row
 
+        pt = dtype.storage_dtype.ptype
+        return nil unless pt && pt.integer?
+        dt = dtype.to_data_type
+        packed = bp_node.buffers.empty? ? Bytes.empty : all_buffers[bp_node.buffers[0].to_i32]
         val_child = patches ? bp_node.children[patches.chunk_offsets_ptype ? 3 : 2]? : bp_node.children[0]?
         full_val = decode_validity_child(val_child, full_len, registry, all_buffers, pool)
         validity = if v = full_val
@@ -5224,20 +6450,16 @@ module Arrow
                      nil
                    end
 
-        pt = dtype.storage_dtype.ptype.not_nil!
-        dt = dtype.to_data_type
-        packed = bp_node.buffers.empty? ? Bytes.empty : all_buffers[bp_node.buffers[0].to_i32]
-        eff_off = offset + start_row
         begin
           case pt
-          when .u8?  then unpack_fl_for_prim(UInt8, UInt8, dt, packed, bit_width, eff_off, out_len, ref_sc.u64_val.to_u8!, validity, pool)
-          when .i8?  then unpack_fl_for_prim(Int8, UInt8, dt, packed, bit_width, eff_off, out_len, ref_sc.i64_val.to_u8!, validity, pool)
-          when .u16? then unpack_fl_for_prim(UInt16, UInt16, dt, packed, bit_width, eff_off, out_len, ref_sc.u64_val.to_u16!, validity, pool)
-          when .i16? then unpack_fl_for_prim(Int16, UInt16, dt, packed, bit_width, eff_off, out_len, ref_sc.i64_val.to_u16!, validity, pool)
-          when .u32? then unpack_fl_for_prim(UInt32, UInt32, dt, packed, bit_width, eff_off, out_len, ref_sc.u64_val.to_u32!, validity, pool)
-          when .i32? then unpack_fl_for_prim(Int32, UInt32, dt, packed, bit_width, eff_off, out_len, ref_sc.i64_val.to_u32!, validity, pool)
-          when .u64? then unpack_fl_for_prim(UInt64, UInt64, dt, packed, bit_width, eff_off, out_len, ref_sc.u64_val, validity, pool)
-          when .i64? then unpack_fl_for_prim(Int64, UInt64, dt, packed, bit_width, eff_off, out_len, ref_sc.i64_val.to_u64!, validity, pool)
+          when .u8?  then unpack_fl_for_prim(UInt8, UInt8, dt, packed, bit_width, eff_off, out_len, ref_sc.as_u64.to_u8!, validity, pool)
+          when .i8?  then unpack_fl_for_prim(Int8, UInt8, dt, packed, bit_width, eff_off, out_len, ref_sc.as_i64.to_u8!, validity, pool)
+          when .u16? then unpack_fl_for_prim(UInt16, UInt16, dt, packed, bit_width, eff_off, out_len, ref_sc.as_u64.to_u16!, validity, pool)
+          when .i16? then unpack_fl_for_prim(Int16, UInt16, dt, packed, bit_width, eff_off, out_len, ref_sc.as_i64.to_u16!, validity, pool)
+          when .u32? then unpack_fl_for_prim(UInt32, UInt32, dt, packed, bit_width, eff_off, out_len, ref_sc.as_u64.to_u32!, validity, pool)
+          when .i32? then unpack_fl_for_prim(Int32, UInt32, dt, packed, bit_width, eff_off, out_len, ref_sc.as_i64.to_u32!, validity, pool)
+          when .u64? then unpack_fl_for_prim(UInt64, UInt64, dt, packed, bit_width, eff_off, out_len, ref_sc.as_u64, validity, pool)
+          when .i64? then unpack_fl_for_prim(Int64, UInt64, dt, packed, bit_width, eff_off, out_len, ref_sc.as_i64.to_u64!, validity, pool)
           else            nil
           end
         rescue ex
@@ -5258,6 +6480,7 @@ module Arrow
         validity : Arrow::ValidityBitmap?,
         pool : Arrow::MemoryPool,
       ) : Arrow::PrimitiveArray(T) forall T, UT
+        FastLanes.check_packed(packed, offset + len - 1, bit_width, UT) if len > 0
         buf = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
         if len > 0
           out_ptr = buf.as_ptr(UT)
@@ -5354,18 +6577,19 @@ module Arrow
       ) : Arrow::ColumnArray
         pt = dtype.storage_dtype.ptype.not_nil!
         case pt
-        when .i8?  then add_for_inplace(enc.as(Arrow::Int8Array), ref_sc.i64_val.to_i8!)
-        when .i16? then add_for_inplace(enc.as(Arrow::Int16Array), ref_sc.i64_val.to_i16!)
-        when .i32? then add_for_inplace(enc.as(Arrow::Int32Array), ref_sc.i64_val.to_i32!)
-        when .i64? then add_for_inplace(enc.as(Arrow::Int64Array), ref_sc.i64_val)
-        when .u8?  then add_for_inplace(enc.as(Arrow::UInt8Array), ref_sc.u64_val.to_u8!)
-        when .u16? then add_for_inplace(enc.as(Arrow::UInt16Array), ref_sc.u64_val.to_u16!)
-        when .u32? then add_for_inplace(enc.as(Arrow::UInt32Array), ref_sc.u64_val.to_u32!)
-        when .u64? then add_for_inplace(enc.as(Arrow::UInt64Array), ref_sc.u64_val)
-        else
-          enc.release
-          raise UnsupportedError.new("Unsupported FastLanes FoR PType #{pt}")
+        when .i8?  then add_for_inplace(enc.as(Arrow::Int8Array), ref_sc.as_i64.to_i8!)
+        when .i16? then add_for_inplace(enc.as(Arrow::Int16Array), ref_sc.as_i64.to_i16!)
+        when .i32? then add_for_inplace(enc.as(Arrow::Int32Array), ref_sc.as_i64.to_i32!)
+        when .i64? then add_for_inplace(enc.as(Arrow::Int64Array), ref_sc.as_i64)
+        when .u8?  then add_for_inplace(enc.as(Arrow::UInt8Array), ref_sc.as_u64.to_u8!)
+        when .u16? then add_for_inplace(enc.as(Arrow::UInt16Array), ref_sc.as_u64.to_u16!)
+        when .u32? then add_for_inplace(enc.as(Arrow::UInt32Array), ref_sc.as_u64.to_u32!)
+        when .u64? then add_for_inplace(enc.as(Arrow::UInt64Array), ref_sc.as_u64)
+        else            raise UnsupportedError.new("Unsupported FastLanes FoR PType #{pt}")
         end
+      rescue ex
+        enc.release
+        raise ex
       end
 
       private def add_for_inplace(enc : Arrow::PrimitiveArray(T), ref_val : T) : Arrow::PrimitiveArray(T) forall T
@@ -5405,7 +6629,7 @@ module Arrow
         full_chunks = deltas_len // FastLanes::CHUNK
         eff_start = offset + start_row
         needed_end = eff_start + out_len
-        return nil if needed_end > full_chunks * FastLanes::CHUNK
+        return nil if offset >= FastLanes::CHUNK || needed_end > full_chunks * FastLanes::CHUNK
 
         bases_len = full_chunks * lanes + (deltas_len % FastLanes::CHUNK > 0 ? 1 : 0)
         first_chunk = eff_start >> 10
@@ -5492,6 +6716,7 @@ module Arrow
         end
         return nil if bp_offset != 0 || (patches && patches.len > 0_u64)
 
+        packed = bp_node.buffers.empty? ? Bytes.empty : all_buffers[bp_node.buffers[0].to_i32]
         val_child = patches ? bp_node.children[patches.chunk_offsets_ptype ? 3 : 2]? : bp_node.children[0]?
         dv = decode_validity_child(val_child, deltas_len, registry, all_buffers, pool)
         validity = if dv_bmp = dv
@@ -5504,32 +6729,31 @@ module Arrow
                      nil
                    end
 
-        packed = bp_node.buffers.empty? ? Bytes.empty : all_buffers[bp_node.buffers[0].to_i32]
         begin
           case pt
           when .u8?
-            ref = has_for ? ref_sc.u64_val.to_u8! : 0_u8
+            ref = has_for ? ref_sc.as_u64.to_u8! : 0_u8
             Arrow::UInt8Array.new(undelta_fused_to_aligned_buffer(UInt8, bases_col, packed, bit_width, ref, has_for, deltas_len, offset, out_len, pool), out_len, validity, dt)
           when .i8?
-            ref = has_for ? ref_sc.i64_val.to_u8! : 0_u8
+            ref = has_for ? ref_sc.as_i64.to_u8! : 0_u8
             Arrow::Int8Array.new(undelta_fused_to_aligned_buffer(UInt8, bases_col, packed, bit_width, ref, has_for, deltas_len, offset, out_len, pool), out_len, validity, dt)
           when .u16?
-            ref = has_for ? ref_sc.u64_val.to_u16! : 0_u16
+            ref = has_for ? ref_sc.as_u64.to_u16! : 0_u16
             Arrow::UInt16Array.new(undelta_fused_to_aligned_buffer(UInt16, bases_col, packed, bit_width, ref, has_for, deltas_len, offset, out_len, pool), out_len, validity, dt)
           when .i16?
-            ref = has_for ? ref_sc.i64_val.to_u16! : 0_u16
+            ref = has_for ? ref_sc.as_i64.to_u16! : 0_u16
             Arrow::Int16Array.new(undelta_fused_to_aligned_buffer(UInt16, bases_col, packed, bit_width, ref, has_for, deltas_len, offset, out_len, pool), out_len, validity, dt)
           when .u32?
-            ref = has_for ? ref_sc.u64_val.to_u32! : 0_u32
+            ref = has_for ? ref_sc.as_u64.to_u32! : 0_u32
             Arrow::UInt32Array.new(undelta_fused_to_aligned_buffer(UInt32, bases_col, packed, bit_width, ref, has_for, deltas_len, offset, out_len, pool), out_len, validity, dt)
           when .i32?
-            ref = has_for ? ref_sc.i64_val.to_u32! : 0_u32
+            ref = has_for ? ref_sc.as_i64.to_u32! : 0_u32
             Arrow::Int32Array.new(undelta_fused_to_aligned_buffer(UInt32, bases_col, packed, bit_width, ref, has_for, deltas_len, offset, out_len, pool), out_len, validity, dt)
           when .u64?
-            ref = has_for ? ref_sc.u64_val : 0_u64
+            ref = has_for ? ref_sc.as_u64 : 0_u64
             Arrow::UInt64Array.new(undelta_fused_to_aligned_buffer(UInt64, bases_col, packed, bit_width, ref, has_for, deltas_len, offset, out_len, pool), out_len, validity, dt)
           when .i64?
-            ref = has_for ? ref_sc.i64_val.to_u64! : 0_u64
+            ref = has_for ? ref_sc.as_i64.to_u64! : 0_u64
             Arrow::Int64Array.new(undelta_fused_to_aligned_buffer(UInt64, bases_col, packed, bit_width, ref, has_for, deltas_len, offset, out_len, pool), out_len, validity, dt)
           else
             validity.try(&.release)
@@ -5553,10 +6777,11 @@ module Arrow
         out_len : Int32,
         pool : Arrow::MemoryPool,
       ) : Arrow::AlignedBuffer forall T
+        FastLanes.check_packed(packed, offset + out_len - 1, bit_width, T) if out_len > 0
+        b_slice = Slice.new(raw_prim_ptr(bases_col).as(Pointer(T)), bases_col.length)
         buf = Arrow::AlignedBuffer.allocate(out_len.to_i64 * sizeof(T), pool: pool, zero: false)
         return buf if out_len == 0
         out_ptr = buf.as_ptr(T)
-        b_slice = Slice.new(raw_prim_ptr(bases_col).as(Pointer(T)), bases_col.length)
         lanes = FastLanes::CHUNK // (sizeof(T) * 8)
         chunk_bytes = 128 * bit_width
         first_chunk = offset >> 10
@@ -5594,13 +6819,28 @@ module Arrow
       ) : Arrow::ColumnArray
         deltas_len = 0
         offset = 0
+        has_validity = false
         r = Proto::Reader.new(meta)
         r.each_field do |f, w|
           case f
           when 1 then deltas_len = r.read_varint.to_i32
           when 2 then offset = r.read_varint.to_i32
+          when 3 then has_validity = r.read_bool
           else        r.skip(w)
           end
+        end
+
+        if offset >= FastLanes::CHUNK || offset.to_i64 + len > deltas_len
+          raise Error.new("fastlanes.delta holds #{deltas_len} deltas, needs [#{offset}, +#{len})")
+        end
+        if has_validity
+          # Vortex >= 0.78 stores nulls in a third child next to dense bases and deltas;
+          # earlier versions keep them in the deltas child, bit-transposed.
+          dense_meta = Proto::Writer.new
+          dense_meta.write_u64(1, deltas_len.to_u64)
+          dense_meta.write_u32(2, offset.to_u32)
+          return decode_masked([ArrayNode.new(registry.intern(ENC_FL_DELTA), dense_meta.to_slice, children: children[0, 2]), children[2]],
+            dtype, len, registry, all_buffers, pool)
         end
 
         pt = dtype.storage_dtype.ptype.not_nil!
@@ -5724,9 +6964,9 @@ module Arrow
 
         values_len = 0
         indices_len = 0
-        indices_ptype = PType::U16
+        indices_ptype = PType::U8
         offsets_len = 0
-        offsets_ptype = PType::U32
+        offsets_ptype = PType::U8
         offset = 0
 
         r = Proto::Reader.new(meta)
@@ -5744,12 +6984,16 @@ module Arrow
 
         raise Error.new("fastlanes.rle requires at least 3 children (values, indices, values_idx_offsets)") if children.size < 3
 
-        values_col = decode_node(children[0], dtype.with_nullability(false), values_len, registry, all_buffers, pool)
-        indices_col = decode_node(children[1], DType.primitive(indices_ptype, dtype.nullable?), indices_len, registry, all_buffers, pool)
-        offsets_col = decode_node(children[2], DType.primitive(offsets_ptype, false), offsets_len, registry, all_buffers, pool)
+        if offset.to_i64 + len > indices_len || (offset + len - 1) // FastLanes::CHUNK >= offsets_len
+          raise Error.new("fastlanes.rle holds #{indices_len} indices in #{offsets_len} chunks, needs [#{offset}, +#{len})")
+        end
 
+        owned = [] of Arrow::ColumnArray
         validity : Arrow::ValidityBitmap? = nil
         begin
+          owned << (values_col = decode_node(children[0], dtype.with_nullability(false), values_len, registry, all_buffers, pool))
+          owned << (indices_col = decode_node(children[1], DType.primitive(indices_ptype, dtype.nullable?), indices_len, registry, all_buffers, pool))
+          owned << (offsets_col = decode_node(children[2], DType.primitive(offsets_ptype, false), offsets_len, registry, all_buffers, pool))
           validity = if children.size >= 4
                        decode_validity_child(children[3], len, registry, all_buffers, pool)
                      elsif iv = indices_col.validity
@@ -5769,6 +7013,7 @@ module Arrow
           when .u16? then decode_fl_rle_prim(UInt16, values_col.as(Arrow::UInt16Array), indices_col, offsets_col, offset, len, dt, validity, pool)
           when .u32? then decode_fl_rle_prim(UInt32, values_col.as(Arrow::UInt32Array), indices_col, offsets_col, offset, len, dt, validity, pool)
           when .u64? then decode_fl_rle_prim(UInt64, values_col.as(Arrow::UInt64Array), indices_col, offsets_col, offset, len, dt, validity, pool)
+          when .f16? then decode_fl_rle_prim(Arrow::Float16, values_col.as(Arrow::Float16Array), indices_col, offsets_col, offset, len, dt, validity, pool)
           when .f32? then decode_fl_rle_prim(Float32, values_col.as(Arrow::Float32Array), indices_col, offsets_col, offset, len, dt, validity, pool)
           when .f64? then decode_fl_rle_prim(Float64, values_col.as(Arrow::Float64Array), indices_col, offsets_col, offset, len, dt, validity, pool)
           else
@@ -5778,9 +7023,7 @@ module Arrow
           validity.try(&.release)
           raise ex
         ensure
-          values_col.release
-          indices_col.release
-          offsets_col.release
+          owned.each(&.release)
         end
       end
 
@@ -5795,18 +7038,19 @@ module Arrow
         validity : Arrow::ValidityBitmap?,
         pool : Arrow::MemoryPool,
       ) : Arrow::PrimitiveArray(T) forall T
-        buf = Arrow::AlignedBuffer.allocate(len * sizeof(T), pool: pool, zero: true)
+        buf = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: true)
         begin
           dst = buf.as_ptr(T)
           vals = values_col.values_ptr
           vals_len = values_col.length
-          offsets_len = offsets_col.length
+          # Slicing drops leading values but keeps the parent's absolute offsets.
+          first_base = read_u64_at(offsets_col, 0)
 
           len.times do |i|
             next if validity && validity.null?(i)
             pos = offset + i
             chunk_idx = pos // FastLanes::CHUNK
-            val_base = chunk_idx < offsets_len ? read_u64_at(offsets_col, chunk_idx) : 0_u64
+            val_base = read_u64_at(offsets_col, chunk_idx) - first_base
             local_idx = read_u64_at(indices_col, pos)
             val_idx = (val_base + local_idx).to_i32
             raise Error.new("fastlanes.rle value index #{val_idx} out of bounds (#{vals_len})") if val_idx < 0 || val_idx >= vals_len
@@ -5818,6 +7062,8 @@ module Arrow
           buf.release
           raise ex
         end
+      ensure
+        Arrow.keep_alive(values_col)
       end
 
       # -----------------------------------------------------------------------
@@ -5857,10 +7103,12 @@ module Arrow
           end
         end
 
-        validity = decode_validity_child(children[0]?, len, registry, all_buffers, pool)
         dict : Bytes? = dict_size > 0 ? node_bufs[0] : nil
         frames = dict_size > 0 ? node_bufs[1..] : node_bufs
+        raise Error.new("vortex.zstd has #{frames.size} frames but #{frame_sizes.size} frame sizes") if frames.size != frame_sizes.size
+        frames.each_with_index { |f, i| ZstdCodec.check_ratio(f, frame_sizes[i]) }
         total_uncomp = frame_sizes.sum
+        validity = decode_validity_child(children[0]?, len, registry, all_buffers, pool)
 
         stor = dtype.storage_dtype
         # Zero-copy fast path: non-null primitive Zstd -> decompress directly into final AlignedBuffer!
@@ -5875,31 +7123,13 @@ module Arrow
                 begin
                   off = 0
                   frames.each_with_index do |fbuf, fi|
-                    usz = frame_sizes[fi]? || 0
-                    next if usz == 0
-                    n = ZstdCodec.decompress_into(fbuf, buf.data_ptr + off, usz, dctx, ddict)
-                    off += n
+                    off += decompress_zstd_frame(fbuf, buf.data_ptr + off, frame_sizes[fi], dctx, ddict)
                   end
                 ensure
                   ddict.try(&.close)
                 end
               end
-              dt = dtype.to_data_type
-              return case pt
-              when .u8?  then Arrow::UInt8Array.new(buf, len, nil, dt)
-              when .u16? then Arrow::UInt16Array.new(buf, len, nil, dt)
-              when .u32? then Arrow::UInt32Array.new(buf, len, nil, dt)
-              when .u64? then Arrow::UInt64Array.new(buf, len, nil, dt)
-              when .i8?  then Arrow::Int8Array.new(buf, len, nil, dt)
-              when .i16? then Arrow::Int16Array.new(buf, len, nil, dt)
-              when .i32? then Arrow::Int32Array.new(buf, len, nil, dt)
-              when .i64? then Arrow::Int64Array.new(buf, len, nil, dt)
-              when .f32? then Arrow::Float32Array.new(buf, len, nil, dt)
-              when .f64? then Arrow::Float64Array.new(buf, len, nil, dt)
-              else
-                buf.release
-                raise UnsupportedError.new("Unsupported Zstd primitive PType #{pt}")
-              end
+              return primitive_from_buffer(pt, dtype.to_data_type, buf, len, nil)
             rescue ex
               buf.release
               raise ex
@@ -5907,17 +7137,20 @@ module Arrow
           end
         end
 
-        raw_buf = Arrow::AlignedBuffer.allocate(Math.max(1_i64, total_uncomp.to_i64), pool: pool, zero: false)
+        raw_buf = begin
+          Arrow::AlignedBuffer.allocate(Math.max(1_i64, total_uncomp.to_i64), pool: pool, zero: false)
+        rescue ex
+          validity.try(&.release)
+          raise ex
+        end
+        owned_validity = validity
         begin
           off = 0
           ZstdCodec.with_dctx do |dctx|
             ddict = dict ? ::Zstd::DDict.new(dict) : nil
             begin
               frames.each_with_index do |fbuf, fi|
-                usz = frame_sizes[fi]? || 0
-                next if usz == 0
-                n = ZstdCodec.decompress_into(fbuf, raw_buf.data_ptr + off, usz, dctx, ddict)
-                off += n
+                off += decompress_zstd_frame(fbuf, raw_buf.data_ptr + off, frame_sizes[fi], dctx, ddict)
               end
             ensure
               ddict.try(&.close)
@@ -5939,21 +7172,28 @@ module Arrow
                   pos += slen
                 end
               end
-              validity.try(&.release)
               rewrap_binary_if_needed(builder.finish, dtype)
             rescue ex
-              validity.try(&.release)
               builder.release
               raise ex
             end
           else
             pt = stor.ptype.not_nil!
-            scattered = scatter_valid_prim(raw, pt.byte_width, len, validity)
-            build_primitive_from_raw(pt, dtype.to_data_type, scattered, len, validity, pool)
+            owned_validity = nil
+            scatter_valid_prim(pt, dtype.to_data_type, raw, len, validity, pool)
           end
         ensure
+          owned_validity.try(&.release)
           raw_buf.release
         end
+      ensure
+        Arrow.keep_alive(buf)
+      end
+
+      private def decompress_zstd_frame(frame : Bytes, dst : Pointer(UInt8), size : Int32, dctx : ::LibZstd::DCtx, ddict : ::Zstd::DDict?) : Int32
+        n = ZstdCodec.decompress_into(frame, dst, size, dctx, ddict)
+        raise Error.new("vortex.zstd frame decompressed to #{n} bytes, expected #{size}") if n != size
+        n
       end
 
       private def decode_zstd_buffers(
@@ -5988,11 +7228,21 @@ module Arrow
           end
         end
 
-        decomp_bufs = Array(Bytes).new(node_bufs.size) do |i|
-          usz = uncomp_sizes[i]? || 0
-          ZstdCodec.decompress(node_bufs[i], usz, nil)
+        raise Error.new("vortex.zstd_buffers has #{uncomp_sizes.size} sizes for #{node_bufs.size} buffers") if uncomp_sizes.size != node_bufs.size
+        node_bufs.each_with_index { |buffer, i| ZstdCodec.check_ratio(buffer, uncomp_sizes[i]) }
+        # These buffers are garbage collected, but count for the limit of the pool.
+        total = uncomp_sizes.sum(0_i64, &.to_i64)
+        pool.reserve(total)
+        begin
+          decomp_bufs = Array(Bytes).new(node_bufs.size) do |i|
+            raw = ZstdCodec.decompress(node_bufs[i], uncomp_sizes[i], nil)
+            raise Error.new("vortex.zstd_buffers buffer #{i} decompressed to #{raw.size} bytes, expected #{uncomp_sizes[i]}") if raw.size != uncomp_sizes[i]
+            raw
+          end
+          decode_by_id(inner_enc, inner_meta, children, decomp_bufs, dtype, len, registry, all_buffers, pool)
+        ensure
+          pool.unreserve(total)
         end
-        decode_by_id(inner_enc, inner_meta, children, decomp_bufs, dtype, len, registry, all_buffers, pool)
       end
 
       # Helper: copies any integer ColumnArray into a flat Int32 buffer (or returns raw Int32/UInt32 pointer)
@@ -6022,6 +7272,8 @@ module Arrow
           count.times { |i| out << read_int_at(arr, i).to_i32 }
         end
         out
+      ensure
+        Arrow.keep_alive(arr)
       end
 
       # O(1) single-element offset lookup for `vortex.primitive`, `fastlanes.bitpacked`,
@@ -6042,7 +7294,7 @@ module Arrow
           ref_sc = VortexScalar.from_proto(node.metadata)
           inner = try_unpack_single_offset(node.children[0], dtype, idx, registry, all_buffers)
           return nil unless inner
-          ref_i = pt.signed_int? ? ref_sc.i64_val.to_i32 : ref_sc.u64_val.to_i32
+          ref_i = pt.signed_int? ? ref_sc.as_i64.to_i32 : ref_sc.as_u64.to_i32
           return inner &+ ref_i
         elsif enc_id == ENC_FL_BITPACKED
           bit_width = 0
@@ -6060,17 +7312,17 @@ module Arrow
           return nil if patches && patches.len > 0_u64
           return 0 if bit_width == 0
           packed = node.buffers.empty? ? Bytes.empty : all_buffers[node.buffers[0].to_i32]
-          p_ptr = packed.to_unsafe
           ri = offset + idx
           case pt
-          when .u8?, .i8?   then FastLanes.unpack_element(p_ptr, ri, bit_width, UInt8).to_i32
-          when .u16?, .i16? then FastLanes.unpack_element(p_ptr, ri, bit_width, UInt16).to_i32
-          when .u32?, .i32? then FastLanes.unpack_element(p_ptr, ri, bit_width, UInt32).to_i32
-          when .u64?, .i64? then FastLanes.unpack_element(p_ptr, ri, bit_width, UInt64).to_i32
+          when .u8?, .i8?   then FastLanes.unpack_checked(packed, ri, bit_width, UInt8).to_i32
+          when .u16?, .i16? then FastLanes.unpack_checked(packed, ri, bit_width, UInt16).to_i32
+          when .u32?, .i32? then FastLanes.unpack_checked(packed, ri, bit_width, UInt32).to_i32
+          when .u64?, .i64? then FastLanes.unpack_checked(packed, ri, bit_width, UInt64).to_i32
           else                   nil
           end
         elsif enc_id == ENC_PRIMITIVE
           raw = node.buffers.empty? ? Bytes.empty : all_buffers[node.buffers[0].to_i32]
+          require_bytes(raw, (idx.to_i64 + 1) * pt.byte_width, "primitive")
           rp = raw.to_unsafe
           case pt
           when .u8?         then rp[idx].to_i32
@@ -6107,7 +7359,7 @@ module Arrow
             d_for_ref = 0_u32
             if d_enc == ENC_FL_FOR && !d_node.children.empty?
               ref_sc = VortexScalar.from_proto(d_node.metadata)
-              d_for_ref = pt.signed_int? ? ref_sc.i64_val.to_u32! : ref_sc.u64_val.to_u32!
+              d_for_ref = pt.signed_int? ? ref_sc.as_i64.to_u32! : ref_sc.as_u64.to_u32!
               d_node = d_node.children[0]
               d_enc = registry.resolve(d_node.encoding_idx)
             end
@@ -6130,9 +7382,10 @@ module Arrow
                 return (base_v.to_u32! &+ d_for_ref &* (row + 1).to_u32).to_i32!
               end
               packed = d_node.buffers.empty? ? Bytes.empty : all_buffers[d_node.buffers[0].to_i32]
+              chunk_base = chunk * FastLanes::CHUNK
+              FastLanes.check_packed(packed, chunk_base, bw, UInt32)
               p_ptr = packed.to_unsafe
               acc = base_v.to_u32!
-              chunk_base = chunk * FastLanes::CHUNK
               rr = 0
               while rr <= row
                 rb = (fl[rr >> 3] << 4) + ((rr & 7) << 7)
@@ -6142,9 +7395,10 @@ module Arrow
               return acc.to_i32!
             elsif d_enc == ENC_PRIMITIVE
               raw = d_node.buffers.empty? ? Bytes.empty : all_buffers[d_node.buffers[0].to_i32]
+              chunk_base = chunk * FastLanes::CHUNK
+              require_bytes(raw, (chunk_base.to_i64 + FastLanes::CHUNK) * 4, "primitive")
               p32 = raw.to_unsafe.as(Pointer(UInt32))
               acc = base_v.to_u32!
-              chunk_base = chunk * FastLanes::CHUNK
               rr = 0
               while rr <= row
                 rb = (fl[rr >> 3] << 4) + ((rr & 7) << 7)
@@ -6163,7 +7417,7 @@ module Arrow
             d_for_ref64 = 0_u64
             if d_enc == ENC_FL_FOR && !d_node.children.empty?
               ref_sc = VortexScalar.from_proto(d_node.metadata)
-              d_for_ref64 = pt.signed_int? ? ref_sc.i64_val.to_u64! : ref_sc.u64_val
+              d_for_ref64 = pt.signed_int? ? ref_sc.as_i64.to_u64! : ref_sc.as_u64
               d_node = d_node.children[0]
               d_enc = registry.resolve(d_node.encoding_idx)
             end
@@ -6185,9 +7439,10 @@ module Arrow
                 return (base_v.to_u64! &+ d_for_ref64 &* (row + 1).to_u64).to_i32!
               end
               packed = d_node.buffers.empty? ? Bytes.empty : all_buffers[d_node.buffers[0].to_i32]
+              chunk_base = chunk * FastLanes::CHUNK
+              FastLanes.check_packed(packed, chunk_base, bw, UInt64)
               p_ptr = packed.to_unsafe
               acc64 = base_v.to_u64!
-              chunk_base = chunk * FastLanes::CHUNK
               rr = 0
               while rr <= row
                 rb = (fl[rr >> 3] << 4) + ((rr & 7) << 7)
@@ -6201,6 +7456,10 @@ module Arrow
         else
           nil
         end
+      rescue OverflowError
+        nil # the full decoder wraps around where the parts of an offset are out of range
+      ensure
+        Arrow.keep_alive(packed)
       end
 
       # Direct typed FSST view builder avoiding `UInt8 -> Int32` widening copies!
@@ -6286,6 +7545,8 @@ module Arrow
         else
           build_fsst_views_slice(vptr, data_ptr, buf_idx, row_start, count, up, const_ulen, min_ulen, validity)
         end
+      ensure
+        Arrow.keep_alive(ulens)
       end
 
       @[AlwaysInline]
@@ -6366,6 +7627,41 @@ module Arrow
         end
       end
 
+      # Decodes the `out_len + 1` compressed-code offsets for rows starting at `start_row`.
+      private def decode_fsst_offsets(
+        node : ArrayNode,
+        dtype : DType,
+        len : Int32,
+        start_row : Int32,
+        out_len : Int32,
+        registry : EncodingRegistry,
+        all_buffers : Array(Bytes),
+        pool : Arrow::MemoryPool,
+      ) : Arrow::ColumnArray
+        if start_row > 0 || out_len < len
+          if part = try_decode_node_slice(node, dtype, len + 1, start_row, out_len + 1, registry, all_buffers, pool)
+            return part
+          end
+        end
+        full = decode_node(node, dtype, len + 1, registry, all_buffers, pool)
+        return full if start_row == 0 && out_len == len
+        begin
+          full.slice(start_row, out_len + 1)
+        ensure
+          full.release
+        end
+      end
+
+      # Raises if `size` compressed bytes, each of which stands for at most 8, cannot make `length`.
+      @[AlwaysInline]
+      private def check_fsst_ratio(size : Int32, length : Int32) : Nil
+        raise Error.new("Vortex FSST string of #{size} bytes cannot hold #{length} bytes") if length > size.to_i64 * 8
+      end
+
+      private def check_fsst_length(actual : Int32, expected : Int32) : Nil
+        raise Error.new("Vortex FSST string decompressed to #{actual} bytes, expected #{expected}") if actual != expected
+      end
+
       private def decode_fsst(
         meta : Bytes,
         children : Array(ArrayNode),
@@ -6401,6 +7697,7 @@ module Arrow
 
         symbols = node_bufs[0]
         sym_lens_bytes = node_bufs[1]
+        require_bytes(symbols, sym_lens_bytes.size.to_i64 * 8, "FSST symbol")
         fsst_table = Fsst.cached_decode_table(symbols, sym_lens_bytes, fsst_cache_key)
         sym_u64_ptr = fsst_table.sym_u64_ptr
         sym_lens_ptr = fsst_table.sym_lens_ptr
@@ -6518,6 +7815,8 @@ module Arrow
               end
             end
 
+            raise Error.new("Negative Vortex FSST string length #{min_ulen}") if min_ulen < 0
+
             # Parallel bulk FSST fast path when execution_context is available on large chunks
             {% if flag?(:execution_context) %}
               if execution_context && out_len >= 16_384 && total_uncomp > 0_i64 && total_uncomp <= (Int32::MAX.to_i64 - 1024_i64)
@@ -6538,11 +7837,7 @@ module Arrow
                 comp_bounds = Array(Int32).new(workers + 1)
                 bounds_ok = true
                 (workers + 1).times do |w|
-                  if !is_sub && w == 0
-                    comp_bounds << 0
-                  elsif !is_sub && w == workers
-                    comp_bounds << comp_size
-                  elsif off_v = try_unpack_single_offset(children[1], coffs_dt, start_row + part_starts[w], registry, all_buffers)
+                  if off_v = try_unpack_single_offset(children[1], coffs_dt, start_row + part_starts[w], registry, all_buffers)
                     comp_bounds << off_v
                   else
                     bounds_ok = false
@@ -6551,20 +7846,7 @@ module Arrow
                 end
 
                 unless bounds_ok
-                  c = if is_sub
-                        if sc = try_decode_node_slice(children[1], coffs_dt, len + 1, start_row, out_len + 1, registry, all_buffers, pool)
-                          sc
-                        else
-                          fc = decode_node(children[1], coffs_dt, len + 1, registry, all_buffers, pool)
-                          begin
-                            fc.slice(start_row, out_len + 1)
-                          ensure
-                            fc.release
-                          end
-                        end
-                      else
-                        decode_node(children[1], coffs_dt, len + 1, registry, all_buffers, pool)
-                      end
+                  c = decode_fsst_offsets(children[1], coffs_dt, len, start_row, out_len, registry, all_buffers, pool)
                   coffs = c
                   cp, coff_buf = borrow_i32_values(c, out_len + 1, pool)
                   comp_bounds.clear
@@ -6683,9 +7965,13 @@ module Arrow
             if total_uncomp > 0_i64 && total_uncomp <= (Int32::MAX.to_i64 - 64_i64)
               bulk_s0 = try_unpack_single_offset(children[1], coffs_dt, start_row, registry, all_buffers)
               bulk_s1 = try_unpack_single_offset(children[1], coffs_dt, start_row + out_len, registry, all_buffers)
-              if bulk_s0.nil? && !is_sub
-                bulk_s0 = 0
-                bulk_s1 = comp_size
+              if bulk_s0.nil? || bulk_s1.nil?
+                # The codes of a sliced array may start and end anywhere in the buffer.
+                unless c = coffs
+                  coffs = c = decode_fsst_offsets(children[1], coffs_dt, len, start_row, out_len, registry, all_buffers, pool)
+                end
+                bulk_s0 = read_int_at(c, 0).to_i32
+                bulk_s1 = read_int_at(c, out_len).to_i32
               end
 
               if (s0 = bulk_s0) && (s1 = bulk_s1) && s0 >= 0 && s1 >= s0 && s1 <= comp_size
@@ -6720,23 +8006,12 @@ module Arrow
             # Exact per-row fallback path (handles all-empty strings, >2GiB, or non-contiguous codes)
             cp_fallback = Pointer(Int32).null
             if coffs.nil?
-              c = if is_sub
-                    if sc = try_decode_node_slice(children[1], coffs_dt, len + 1, start_row, out_len + 1, registry, all_buffers, pool)
-                      sc
-                    else
-                      fc = decode_node(children[1], coffs_dt, len + 1, registry, all_buffers, pool)
-                      begin
-                        fc.slice(start_row, out_len + 1)
-                      ensure
-                        fc.release
-                      end
-                    end
-                  else
-                    decode_node(children[1], coffs_dt, len + 1, registry, all_buffers, pool)
-                  end
+              c = decode_fsst_offsets(children[1], coffs_dt, len, start_row, out_len, registry, all_buffers, pool)
               coffs = c
               cp_fallback, coff_buf = borrow_i32_values(c, out_len + 1, pool)
             else
+              coff_buf.try(&.release)
+              coff_buf = nil
               cp_fallback, coff_buf = borrow_i32_values(coffs.not_nil!, out_len + 1, pool)
             end
 
@@ -6786,10 +8061,12 @@ module Arrow
                   end
                   if ul <= Arrow::StringView::INLINE_MAX_LEN
                     actual = Fsst.decompress_into_padded(sym_u64_ptr, sym_lens_ptr, comp_ptr + s, e - s, inline_ptr, ul)
+                    check_fsst_length(actual, ul)
                     vptr[i] = Arrow::StringView.make_inline(inline_ptr, actual)
                   else
                     dst = data_ptr + data_off
-                    actual = Fsst.decompress_into_padded64(sym_u64_ptr, sym_lens_ptr, comp_ptr + s, e - s, dst, ul)
+                    actual = Fsst.decompress_bulk_padded64(sym_u64_ptr, sym_lens_ptr, comp_ptr + s, e - s, dst, ul)
+                    check_fsst_length(actual, ul)
                     if actual <= Arrow::StringView::INLINE_MAX_LEN
                       vptr[i] = Arrow::StringView.make_inline(dst, actual)
                     else
@@ -6822,8 +8099,13 @@ module Arrow
         else
           # Legacy 2-buffer format: children[0] = VarBin(Binary), children[1] = uncompressed_lengths
           codes_arr = decode_node(children[0], DType.binary(dtype.nullable?), len, registry, all_buffers, pool).as(Arrow::BinaryViewArray)
-          ulens = decode_node(children[1], DType.primitive(uncomp_pt, false), len, registry, all_buffers, pool)
-          builder = Arrow::Utf8ViewArrayBuilder.new(out_len, pool: pool)
+          ulens = begin
+            decode_node(children[1], DType.primitive(uncomp_pt, false), len, registry, all_buffers, pool)
+          rescue ex
+            codes_arr.release
+            raise ex
+          end
+          builder = views_builder(out_len, pool, codes_arr, ulens)
           scratch = Bytes.new(256)
           begin
             ulen_vals = extract_i32_values(ulens, len)
@@ -6837,9 +8119,11 @@ module Arrow
                 if ul <= 0
                   builder.append_bytes(Bytes.empty)
                 else
-                  scratch = Bytes.new(ul + 8) if scratch.size < ul + 8
                   raw = codes_arr.raw_bytes(i)
+                  check_fsst_ratio(raw.size, ul)
+                  scratch = Bytes.new(ul + 8) if scratch.size < ul + 8
                   actual = Fsst.decompress_into_padded(sym_u64_ptr, sym_lens_ptr, raw.to_unsafe, raw.size, scratch.to_unsafe, ul)
+                  check_fsst_length(actual, ul)
                   builder.append_bytes(scratch[0, actual])
                 end
               end
@@ -6853,6 +8137,8 @@ module Arrow
             ulens.release
           end
         end
+      ensure
+        Arrow.keep_alive(su, db, ulen_vals)
       end
 
       # Unpacks `{start_offset, end_offset}` pairs for sparse `row_indices` directly
@@ -6871,6 +8157,7 @@ module Arrow
         return false unless pt
         idx_ptr = row_indices.to_unsafe
         out_len = row_indices.size
+        max_row = row_indices.max.to_i32
 
         if enc_id == ENC_FL_BITPACKED
           bit_width = 0
@@ -6888,6 +8175,13 @@ module Arrow
           return false if patches && patches.len > 0_u64
           packed = node.buffers.empty? ? Bytes.empty : all_buffers[node.buffers[0].to_i32]
           p_ptr = packed.to_unsafe
+          last = offset + max_row + 1
+          case pt
+          when .u8?, .i8?   then FastLanes.check_packed(packed, last, bit_width, UInt8)
+          when .u16?, .i16? then FastLanes.check_packed(packed, last, bit_width, UInt16)
+          when .u32?, .i32? then FastLanes.check_packed(packed, last, bit_width, UInt32)
+          when .u64?, .i64? then FastLanes.check_packed(packed, last, bit_width, UInt64)
+          end
           case pt
           when .u8?, .i8?
             out_len.times do |i|
@@ -6919,6 +8213,7 @@ module Arrow
           return true
         elsif enc_id == ENC_PRIMITIVE
           raw = node.buffers.empty? ? Bytes.empty : all_buffers[node.buffers[0].to_i32]
+          require_bytes(raw, (max_row.to_i64 + 2) * pt.byte_width, "primitive")
           rp = raw.to_unsafe
           case pt
           when .u8?
@@ -6954,6 +8249,8 @@ module Arrow
           return true
         end
         false
+      ensure
+        Arrow.keep_alive(packed)
       end
 
       # Selective sparse-row FSST decoder: decompresses ONLY `row_indices` (e.g. 4 rows
@@ -6985,6 +8282,7 @@ module Arrow
 
         symbols = node_bufs[0]
         sym_lens_bytes = node_bufs[1]
+        require_bytes(symbols, sym_lens_bytes.size.to_i64 * 8, "FSST symbol")
         fsst_table = Fsst.cached_decode_table(symbols, sym_lens_bytes, fsst_cache_key)
         sym_u64_ptr = fsst_table.sym_u64_ptr
         sym_lens_ptr = fsst_table.sym_lens_ptr
@@ -7099,6 +8397,7 @@ module Arrow
               end
               dst = data_ptr + data_off
               actual = Fsst.decompress_into_padded(sym_u64_ptr, sym_lens_ptr, comp_ptr + s, e - s, dst, cul)
+              check_fsst_length(actual, cul)
               if actual <= Arrow::StringView::INLINE_MAX_LEN
                 vptr[oi] = Arrow::StringView.make_inline(dst, actual)
               else
@@ -7131,10 +8430,12 @@ module Arrow
                   end
                   if ul <= Arrow::StringView::INLINE_MAX_LEN
                     actual = Fsst.decompress_into_padded(sym_u64_ptr, sym_lens_ptr, comp_ptr + s, e - s, inline_ptr, ul)
+                    check_fsst_length(actual, ul)
                     vptr[oi] = Arrow::StringView.make_inline(inline_ptr, actual)
                   else
                     dst = data_ptr + data_off
                     actual = Fsst.decompress_into_padded(sym_u64_ptr, sym_lens_ptr, comp_ptr + s, e - s, dst, ul)
+                    check_fsst_length(actual, ul)
                     if actual <= Arrow::StringView::INLINE_MAX_LEN
                       vptr[oi] = Arrow::StringView.make_inline(dst, actual)
                     else
@@ -7165,6 +8466,8 @@ module Arrow
           ulens.try(&.release)
           coffs.try(&.release)
         end
+      ensure
+        Arrow.keep_alive(pb, db)
       end
 
       private def try_constant_i32(
@@ -7181,10 +8484,10 @@ module Arrow
         return nil unless pt
         case pt
         when .u8?, .u16?, .u32?, .u64?
-          v = sc.u64_val
+          v = sc.as_u64
           v <= Int32::MAX.to_u64 ? v.to_i32 : nil
         when .i8?, .i16?, .i32?, .i64?
-          v = sc.i64_val
+          v = sc.as_i64
           (v >= Int32::MIN.to_i64 && v <= Int32::MAX.to_i64) ? v.to_i32 : nil
         else
           nil
@@ -7212,6 +8515,8 @@ module Arrow
             raise ex
           end
         end
+      ensure
+        Arrow.keep_alive(buf)
       end
 
       private def fill_i32_values(arr : Arrow::ColumnArray, dst : Pointer(Int32), count : Int32) : Nil
@@ -7226,7 +8531,7 @@ module Arrow
           p = arr.values_ptr
           count.times { |i| dst[i] = p[i].to_i32 }
         when Arrow::Int32Array
-          Arrow::AlignedLibC.memcpy(dst.as(Void*), arr.values_ptr.as(Void*), (count * 4).to_u64) if count > 0
+          Arrow::AlignedLibC.memcpy(dst.as(Void*), arr.values_ptr.as(Void*), count.to_u64 * 4) if count > 0
         when Arrow::Int64Array
           p = arr.values_ptr
           count.times { |i| dst[i] = p[i].to_i32 }
@@ -7236,6 +8541,8 @@ module Arrow
         else
           count.times { |i| dst[i] = read_int_at(arr, i).to_i32 }
         end
+      ensure
+        Arrow.keep_alive(arr)
       end
 
       # Fused L1-cache-resident ALP + FoR + BitPacked slice decoder:
@@ -7259,7 +8566,7 @@ module Arrow
         bp_node : ArrayNode? = nil
         if child_id == ENC_FL_FOR && !child.children.empty?
           if registry.resolve(child.children[0].encoding_idx) == ENC_FL_BITPACKED
-            ref_i64 = VortexScalar.from_proto(child.metadata).i64_val
+            ref_i64 = VortexScalar.from_proto(child.metadata).as_i64
             bp_node = child.children[0]
           end
         elsif child_id == ENC_FL_BITPACKED
@@ -7280,7 +8587,9 @@ module Arrow
           end
         end
         return nil if patches && patches.len > 0_u64
+        eff_off = offset + start_row
 
+        packed = bp.buffers.empty? ? Bytes.empty : all_buffers[bp.buffers[0].to_i32]
         val_child = patches ? bp.children[patches.chunk_offsets_ptype ? 3 : 2]? : bp.children[0]?
         full_val = decode_validity_child(val_child, full_len, registry, all_buffers, pool)
         validity = if v = full_val
@@ -7295,9 +8604,12 @@ module Arrow
                      nil
                    end
 
-        packed = bp.buffers.empty? ? Bytes.empty : all_buffers[bp.buffers[0].to_i32]
-        eff_off = offset + start_row
         begin
+          raise Error.new("Vortex ALP exponents (#{exp_e}, #{exp_f}) out of range") unless Alp.valid_exponents?(exp_e, exp_f, pt)
+          if out_len > 0
+            last = eff_off + out_len - 1
+            pt.f32? ? FastLanes.check_packed(packed, last, bit_width, UInt32) : FastLanes.check_packed(packed, last, bit_width, UInt64)
+          end
           if pt.f32?
             buf = Arrow::AlignedBuffer.allocate(out_len.to_i64 * 4_i64, pool: pool, zero: false)
             dst = buf.as_ptr(Float32)
@@ -7474,7 +8786,7 @@ module Arrow
         pool : Arrow::MemoryPool,
       ) : Arrow::ColumnArray
         begin
-          val = enc.validity.try(&.retain)
+          raise Error.new("Vortex ALP exponents (#{exp_e}, #{exp_f}) out of range") unless Alp.valid_exponents?(exp_e, exp_f, pt)
           if pt.f32?
             e32 = enc.as(Arrow::Int32Array).values_ptr
             buf = Arrow::AlignedBuffer.allocate(len.to_i64 * 4_i64, pool: pool, zero: false)
@@ -7486,7 +8798,7 @@ module Arrow
             else
               len.times { |i| dst[i] = (e32[i].to_f32 * f10) * if10 }
             end
-            Arrow::Float32Array.new(buf, len, val, Arrow::DataType.float32)
+            Arrow::Float32Array.new(buf, len, enc.validity.try(&.retain), Arrow::DataType.float32)
           else
             e64 = enc.as(Arrow::Int64Array).values_ptr
             buf = Arrow::AlignedBuffer.allocate(len.to_i64 * 8_i64, pool: pool, zero: false)
@@ -7498,7 +8810,7 @@ module Arrow
             else
               len.times { |i| dst[i] = (e64[i].to_f64 * f10) * if10 }
             end
-            Arrow::Float64Array.new(buf, len, val, Arrow::DataType.float64)
+            Arrow::Float64Array.new(buf, len, enc.validity.try(&.retain), Arrow::DataType.float64)
           end
         ensure
           enc.release
@@ -7537,16 +8849,7 @@ module Arrow
               end
 
         if p = patches
-          if p.len > 0_u64
-            p_idxs = decode_node(children[1], DType.primitive(p.indices_ptype, false), p.len.to_i32, registry, all_buffers, pool)
-            p_vals = decode_node(children[2], dtype, p.len.to_i32, registry, all_buffers, pool)
-            begin
-              arr = apply_patches(arr, p_idxs, p_vals, p.offset, len, dtype, pool, preserve_validity: true)
-            ensure
-              p_idxs.release
-              p_vals.release
-            end
-          end
+          arr = decode_and_apply_patches(arr, children, 1, p, dtype, len, registry, all_buffers, pool, preserve_validity: true)
         end
         arr
       end
@@ -7559,6 +8862,8 @@ module Arrow
         registry : EncodingRegistry,
         all_buffers : Array(Bytes),
         pool : Arrow::MemoryPool,
+        row_indices : Array(UInt32)? = nil,
+        sel : Arrow::SelectionVector? = nil,
       ) : Arrow::ColumnArray
         right_bw = 0
         dict_len = 0
@@ -7588,47 +8893,49 @@ module Arrow
 
         pt = dtype.storage_dtype.ptype.not_nil!
         right_pt = pt.f32? ? PType::U32 : PType::U64
-        left_col = decode_node(children[0], DType.primitive(left_pt, dtype.nullable?), len, registry, all_buffers, pool)
-        right_col = decode_node(children[1], DType.primitive(right_pt, false), len, registry, all_buffers, pool)
-        begin
-          left_bits = Array(UInt16).new(len) do |i|
-            code = read_u64_at(left_col, i).to_i32
-            dict[code]? || 0_u16
+        raise UnsupportedError.new("Unsupported vortex.alprd PType #{pt}") unless pt.f32? || pt.f64?
+        raise Error.new("vortex.alprd right bit width #{right_bw} out of range") unless 0 <= right_bw < pt.byte_width * 8
+        with_children do |owned|
+          owned << (left_col = decode_child_rows(children[0], DType.primitive(left_pt, dtype.nullable?), len, registry, all_buffers, pool, row_indices, sel))
+          owned << (right_col = decode_child_rows(children[1], DType.primitive(right_pt, false), len, registry, all_buffers, pool, row_indices, sel))
+          out_len = row_indices.try(&.size) || len
+          left_bits = Array(UInt16).new(out_len) do |i|
+            code = read_u64_at(left_col, i)
+            next dict[code] if code < dict.size
+            # Null slots hold arbitrary codes; anything else is corrupt.
+            left_col.null?(i) ? 0_u16 : raise Error.new("vortex.alprd code #{code} out of bounds for #{dict.size} entries")
           end
 
           if p = patches
             if p.len > 0_u64
-              p_idxs = decode_node(children[2], DType.primitive(p.indices_ptype, false), p.len.to_i32, registry, all_buffers, pool)
-              p_vals = decode_node(children[3], DType.primitive(left_pt, false), p.len.to_i32, registry, all_buffers, pool)
-              begin
-                p.len.to_i32.times do |k|
-                  tidx = (read_u64_at(p_idxs, k) - p.offset).to_i32
-                  left_bits[tidx] = read_u64_at(p_vals, k).to_u16! if 0 <= tidx < len
+              owned << (p_idxs = decode_node(children[2], DType.primitive(p.indices_ptype, false), p.len.to_i32, registry, all_buffers, pool))
+              owned << (p_vals = decode_node(children[3], DType.primitive(left_pt, false), p.len.to_i32, registry, all_buffers, pool))
+              if row_indices
+                row_indices.each_with_index do |row, i|
+                  k = (0...p.len.to_i32).bsearch { |j| read_u64_at(p_idxs, j) - p.offset >= row }
+                  left_bits[i] = read_u64_at(p_vals, k).to_u16! if k && read_u64_at(p_idxs, k) - p.offset == row
                 end
-              ensure
-                p_idxs.release
-                p_vals.release
+              else
+                p.len.to_i32.times do |k|
+                  left_bits[read_u64_at(p_idxs, k) - p.offset] = read_u64_at(p_vals, k).to_u16!
+                end
               end
             end
           end
 
-          val = left_col.validity.try(&.retain)
           if pt.f32?
             rptr = right_col.as(Arrow::UInt32Array).values_ptr
-            buf = Arrow::AlignedBuffer.allocate(len * 4, pool: pool, zero: false)
+            buf = Arrow::AlignedBuffer.allocate(out_len.to_i64 * 4, pool: pool, zero: false)
             dst = buf.as_ptr(UInt32)
-            len.times { |i| dst[i] = (left_bits[i].to_u32 << right_bw) | rptr[i] }
-            Arrow::Float32Array.new(buf, len, val, Arrow::DataType.float32)
+            out_len.times { |i| dst[i] = (left_bits[i].to_u32 << right_bw) | rptr[i] }
+            Arrow::Float32Array.new(buf, out_len, left_col.validity.try(&.retain), Arrow::DataType.float32)
           else
             rptr = right_col.as(Arrow::UInt64Array).values_ptr
-            buf = Arrow::AlignedBuffer.allocate(len * 8, pool: pool, zero: false)
+            buf = Arrow::AlignedBuffer.allocate(out_len.to_i64 * 8, pool: pool, zero: false)
             dst = buf.as_ptr(UInt64)
-            len.times { |i| dst[i] = (left_bits[i].to_u64 << right_bw) | rptr[i] }
-            Arrow::Float64Array.new(buf, len, val, Arrow::DataType.float64)
+            out_len.times { |i| dst[i] = (left_bits[i].to_u64 << right_bw) | rptr[i] }
+            Arrow::Float64Array.new(buf, out_len, left_col.validity.try(&.retain), Arrow::DataType.float64)
           end
-        ensure
-          left_col.release
-          right_col.release
         end
       end
 
@@ -7681,15 +8988,35 @@ module Arrow
           end
         end
 
-        validity = decode_validity_child(children[0]?, len, registry, all_buffers, pool)
         n_chunks = chunk_page_counts.size
+        if node_bufs.size != n_chunks + page_n_values.size
+          raise Error.new("vortex.pco has #{node_bufs.size} buffers for #{n_chunks} chunks and #{page_n_values.size} pages")
+        end
         chunk_metas = node_bufs[0, n_chunks]
         pages = node_bufs[n_chunks..]
-
         pt = dtype.storage_dtype.ptype.not_nil!
-        raw_valid = PcoCodec.decompress(pt, header, chunk_metas, chunk_page_counts, pages, page_n_values, total_valid)
-        scattered = scatter_valid_prim(raw_valid, pt.byte_width, len, validity)
-        build_primitive_from_raw(pt, dtype.to_data_type, scattered, len, validity, pool)
+        validity = decode_validity_child(children[0]?, len, registry, all_buffers, pool)
+        begin
+          expected = validity.try(&.valid_count) || len
+          raise Error.new("vortex.pco pages hold #{total_valid} values, expected #{expected}") if total_valid != expected
+          if validity.nil?
+            buf = fill_buffer(UInt8, len, pool, width: pt.byte_width) do |dst|
+              PcoCodec.decompress_into(pt, header, chunk_metas, chunk_page_counts, pages, page_n_values, total_valid, dst)
+            end
+            return primitive_from_buffer(pt, dtype.to_data_type, buf, len, nil)
+          end
+          values = fill_buffer(UInt8, total_valid, pool, width: pt.byte_width) do |dst|
+            PcoCodec.decompress_into(pt, header, chunk_metas, chunk_page_counts, pages, page_n_values, total_valid, dst)
+          end
+        rescue ex
+          validity.try(&.release)
+          raise ex
+        end
+        begin
+          scatter_valid_prim(pt, dtype.to_data_type, values.to_slice, len, validity, pool)
+        ensure
+          values.release
+        end
       end
 
       # -----------------------------------------------------------------------
@@ -7702,52 +9029,38 @@ module Arrow
         bin
       end
 
-      private def scatter_valid_prim(valid_bytes : Bytes, bw : Int32, len : Int32, validity : Arrow::ValidityBitmap?) : Bytes
-        return valid_bytes if validity.nil?
-        dst = Bytes.new(len * bw, 0_u8)
-        return dst if len == 0 || valid_bytes.empty?
-        if valid_bytes.size >= validity.valid_count * bw
-          case bw
-          when 1
-            validity.scatter_dense_from(dst.to_unsafe, valid_bytes.to_unsafe, len, 0_u8)
-            return dst
-          when 2
-            validity.scatter_dense_from(dst.to_unsafe.as(Pointer(UInt16)), valid_bytes.to_unsafe.as(Pointer(UInt16)), len, 0_u16)
-            return dst
-          when 4
-            validity.scatter_dense_from(dst.to_unsafe.as(Pointer(UInt32)), valid_bytes.to_unsafe.as(Pointer(UInt32)), len, 0_u32)
-            return dst
-          when 8
-            validity.scatter_dense_from(dst.to_unsafe.as(Pointer(UInt64)), valid_bytes.to_unsafe.as(Pointer(UInt64)), len, 0_u64)
-            return dst
+      # Spreads `values`, one of `width` bytes per valid row, over the rows of a `ptype` array.
+      # Takes ownership of `validity`.
+      private def scatter_valid_prim(ptype : PType, dt : Arrow::DataType, values : Bytes, len : Int32, validity : Arrow::ValidityBitmap?, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+        return build_primitive_from_raw(ptype, dt, values, len, validity, pool) if validity.nil?
+        begin
+          width = ptype.byte_width
+          require_bytes(values, validity.valid_count.to_i64 * width, "compressed values")
+          buffer = fill_buffer(UInt8, len, pool, zero: true, width: width) do |dst|
+            next if values.empty?
+            src = values.to_unsafe
+            case width
+            when 1 then validity.scatter_dense_from(dst, src, len, 0_u8)
+            when 2 then validity.scatter_dense_from(dst.as(Pointer(UInt16)), src.as(Pointer(UInt16)), len, 0_u16)
+            when 4 then validity.scatter_dense_from(dst.as(Pointer(UInt32)), src.as(Pointer(UInt32)), len, 0_u32)
+            else        validity.scatter_dense_from(dst.as(Pointer(UInt64)), src.as(Pointer(UInt64)), len, 0_u64)
+            end
           end
+        rescue ex
+          validity.release
+          raise ex
         end
-        k = 0
-        len.times do |i|
-          next if validity.null?(i)
-          src_off = k * bw
-          break if src_off + bw > valid_bytes.size
-          valid_bytes[src_off, bw].copy_to(dst[i * bw, bw])
-          k += 1
-        end
-        dst
+        primitive_from_buffer(ptype, dt, buffer, len, validity)
       end
 
-      private def apply_patches(
-        base : Arrow::ColumnArray,
+      private def resolve_patches(
         p_idxs : Arrow::ColumnArray,
-        p_vals : Arrow::ColumnArray,
         offset : UInt64,
         len : Int32,
-        dtype : DType,
-        pool : Arrow::MemoryPool,
-        preserve_validity : Bool = false,
-        chunk_offsets : Arrow::ColumnArray? = nil,
-        offset_within_chunk : UInt64? = nil,
-      ) : Arrow::ColumnArray
+        chunk_offsets : Arrow::ColumnArray?,
+        offset_within_chunk : UInt64?,
+      ) : Array({Int32, Int32})
         n_patches = p_idxs.length
-        return base if n_patches == 0
-
         # Resolve effective `{patch_k, target_idx}` pairs honoring `chunk_offsets` and `offset_within_chunk`.
         # In Vortex 0.76:
         # - Without chunk_offsets: target_idx = p_idxs[k] - offset
@@ -7785,113 +9098,171 @@ module Arrow
                        global_in_chunks = c.to_i64 * FastLanes::CHUNK.to_i64 + raw_idx.to_i64
                        (global_in_chunks - owc.to_i64).to_i32
                      else
-                       next if raw_idx < offset
                        (raw_idx - offset).to_i32
                      end
-              resolved_pairs << {k, tidx} if 0 <= tidx < len
+              raise Error.new("Vortex patch index #{tidx} out of bounds for #{len} rows") unless 0 <= tidx < len
+              resolved_pairs << {k, tidx}
             end
           end
         else
           n_patches.times do |k|
             raw_idx = read_u64_at(p_idxs, k)
-            next if raw_idx < offset
             tidx = (raw_idx - offset).to_i32
-            resolved_pairs << {k, tidx} if 0 <= tidx < len
+            raise Error.new("Vortex patch index #{tidx} out of bounds for #{len} rows") unless tidx < len
+            resolved_pairs << {k, tidx}
           end
         end
 
+        resolved_pairs
+      end
+
+      # Overwrites `base` (owned) with `p_vals` at the resolved `{patch, row}` pairs.
+      private def apply_patches(
+        base : Arrow::ColumnArray,
+        p_vals : Arrow::ColumnArray,
+        resolved_pairs : Array({Int32, Int32}),
+        len : Int32,
+        pool : Arrow::MemoryPool,
+        preserve_validity : Bool = false,
+      ) : Arrow::ColumnArray
         return base if resolved_pairs.empty?
-
-        case base
-        when Arrow::Utf8ViewArray
-          pv = p_vals.as(Arrow::Utf8ViewArray)
-          pmap = Hash(Int32, Int32).new(initial_capacity: resolved_pairs.size)
-          resolved_pairs.each { |(k, tidx)| pmap[tidx] = k }
-          builder = Arrow::Utf8ViewArrayBuilder.new(len, pool: pool)
-          begin
-            len.times do |i|
-              if pk = pmap[i]?
-                if pv.null?(pk)
-                  builder.append_null
-                else
-                  builder.append_bytes(pv.raw_bytes(pk))
-                end
-              elsif base.null?(i)
-                builder.append_null
-              else
-                builder.append_bytes(base.raw_bytes(i))
-              end
+        with_children do |owned|
+          owned << base
+          case base
+          when Arrow::Utf8ViewArray
+            patch_views(base, p_vals.as(Arrow::Utf8ViewArray), resolved_pairs, len, pool)
+          when Arrow::BinaryViewArray
+            patch_views(base, p_vals.as(Arrow::BinaryViewArray), resolved_pairs, len, pool)
+          when Arrow::BooleanArray
+            patches = p_vals.as(Arrow::BooleanArray)
+            values = patch_bits(base.values, resolved_pairs, len, pool) { |k| patches.raw_value(k) }
+            begin
+              validity = patched_validity(base, p_vals, resolved_pairs, len, pool)
+            rescue ex
+              values.release
+              raise ex
             end
-            base.release
-            builder.finish
-          rescue ex
-            base.release
-            builder.release
-            raise ex
-          end
-        when Arrow::BinaryViewArray
-          pv = p_vals.as(Arrow::BinaryViewArray)
-          pmap = Hash(Int32, Int32).new(initial_capacity: resolved_pairs.size)
-          resolved_pairs.each { |(k, tidx)| pmap[tidx] = k }
-          builder = Arrow::BinaryViewArrayBuilder.new(len, pool: pool)
-          begin
-            len.times do |i|
-              if pk = pmap[i]?
-                if pv.null?(pk)
-                  builder.append_null
-                else
-                  builder.append_bytes(pv.raw_bytes(pk))
-                end
-              elsif base.null?(i)
-                builder.append_null
-              else
-                builder.append_bytes(base.raw_bytes(i))
-              end
+            Arrow::BooleanArray.new(values, validity, len)
+          when Arrow::ListArray, Arrow::StructArray, Arrow::MapArray, Arrow::FixedSizeListArray, Arrow::FixedSizeBinaryArray, Arrow::UnionArray
+            # Row i comes from `base` unless a patch redirects it to the appended values.
+            rows = Array(UInt32).new(len, &.to_u32)
+            resolved_pairs.each { |(k, tidx)| rows[tidx] = (len + k).to_u32 }
+            sel = Arrow::SelectionVector.from_indices(rows, pool: pool)
+            begin
+              owned << (both = Arrow::Kernels.concat_arrays([base, p_vals] of Arrow::ColumnArray, pool))
+              Arrow::Kernels.take(both, sel, pool)
+            ensure
+              sel.release
             end
-            base.release
-            builder.finish
-          rescue ex
-            base.release
-            builder.release
-            raise ex
-          end
-        when Arrow::BooleanArray
-          pv = p_vals.as(Arrow::BooleanArray)
-          vals = Array(Bool?).new(len) { |i| base.null?(i) ? nil : base.raw_value(i) }
-          resolved_pairs.each do |(k, tidx)|
-            vals[tidx] = pv.null?(k) ? nil : pv.raw_value(k)
-          end
-          base.release
-          Arrow::BooleanArray.from_nullable(vals, pool: pool)
-        else
-          # Primitive (or Decimal128) in-place patch + optional validity update
-          stor = dtype.storage_dtype
-          bw = stor.tag.decimal? ? 16 : stor.ptype.not_nil!.byte_width
-          dst_ptr = raw_prim_ptr(base)
-          src_ptr = raw_prim_ptr(p_vals)
-          resolved_pairs.each do |(k, tidx)|
-            unless p_vals.null?(k)
-              Slice.new(src_ptr + k * bw, bw).copy_to(Slice.new(dst_ptr + tidx * bw, bw))
+          else
+            # Primitives (or decimals) are patched in place.
+            dst = raw_prim_ptr(base)
+            src = raw_prim_ptr(p_vals)
+            case prim_byte_width(base)
+            when  1 then patch_values(dst, src, p_vals, resolved_pairs)
+            when  2 then patch_values(dst.as(Pointer(UInt16)), src.as(Pointer(UInt16)), p_vals, resolved_pairs)
+            when  4 then patch_values(dst.as(Pointer(UInt32)), src.as(Pointer(UInt32)), p_vals, resolved_pairs)
+            when  8 then patch_values(dst.as(Pointer(UInt64)), src.as(Pointer(UInt64)), p_vals, resolved_pairs)
+            when 16 then patch_values(dst.as(Pointer(UInt128)), src.as(Pointer(UInt128)), p_vals, resolved_pairs)
+            else         patch_values(dst.as(Pointer(Arrow::Int256)), src.as(Pointer(Arrow::Int256)), p_vals, resolved_pairs)
             end
+            validity = patched_validity(base, p_vals, resolved_pairs, len, pool) unless preserve_validity
+            attach_validity(base.retain, validity, pool)
           end
-          return base if preserve_validity
-
-          # Rebuild validity when sparse fill_value was null or patches carry nulls
-          vb = Arrow::ValidityBitmapBuilder.new(len, pool: pool)
-          pmap = Hash(Int32, Int32).new(initial_capacity: resolved_pairs.size)
-          resolved_pairs.each { |(k, tidx)| pmap[tidx] = k }
-          len.times do |i|
-            if pk = pmap[i]?
-              vb.append(!p_vals.null?(pk))
-            else
-              vb.append(!base.null?(i))
-            end
-          end
-          new_val = vb.finish
-          attach_validity(base, new_val, pool)
         end
       end
 
+      private def patch_values(dst : Pointer(X), src : Pointer(X), p_vals : Arrow::ColumnArray, pairs : Array({Int32, Int32})) : Nil forall X
+        if p_vals.null_count == 0
+          pairs.each { |(k, tidx)| dst[tidx] = src[k] }
+        else
+          pairs.each { |(k, tidx)| dst[tidx] = src[k] unless p_vals.null?(k) }
+        end
+      end
+
+      # Redirects the views of patched rows to the patches' string data, copying none of it.
+      private def patch_views(base : A, patches : A, pairs : Array({Int32, Int32}), len : Int32, pool : Arrow::MemoryPool) : A forall A
+        views = fill_buffer(Arrow::StringView, len, pool) do |dst|
+          base.views_ptr.copy_to(dst, len)
+          shift = base.data_buffers.size
+          pairs.each do |(k, tidx)|
+            next if patches.null?(k)
+            view = patches.views_ptr[k]
+            view.word_a += shift unless view.inline?
+            dst[tidx] = view
+          end
+        end
+        begin
+          validity = patched_validity(base, patches, pairs, len, pool)
+        rescue ex
+          views.release
+          raise ex
+        end
+        A.new(views, base.data_buffers.map(&.retain) + patches.data_buffers.map(&.retain), len, validity)
+      ensure
+        Arrow.keep_alive(base, patches)
+      end
+
+      # The validity of `base` with that of the patches put in place, or `nil` if neither has nulls.
+      private def patched_validity(
+        base : Arrow::ColumnArray,
+        p_vals : Arrow::ColumnArray,
+        pairs : Array({Int32, Int32}),
+        len : Int32,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::ValidityBitmap?
+        return nil if base.null_count == 0 && p_vals.null_count == 0
+        validity = patch_bits(base.validity, pairs, len, pool) { |k| !p_vals.null?(k) }
+        return validity if base.null_count > 0 || !validity.all_valid?
+        validity.release
+        nil
+      end
+
+      # Copies the first `len` bits of `source`, or as many set ones, and replaces the patched
+      # ones by what the block returns for the patch.
+      private def patch_bits(
+        source : Arrow::ValidityBitmap?,
+        pairs : Array({Int32, Int32}),
+        len : Int32,
+        pool : Arrow::MemoryPool,
+        & : Int32 -> Bool
+      ) : Arrow::ValidityBitmap
+        words = Arrow::ValidityBitmap.words_for_bits(len)
+        buffer = fill_buffer(UInt64, words, pool) do |dst|
+          if source
+            ptr = source.buffer.data_ptr
+            size = source.buffer.byte_length
+            words.times { |w| dst[w] = Arrow::ValidityBitmap.read_word_at(ptr, size, source.bit_offset.to_i64 + w.to_i64 * 64) }
+          else
+            words.times { |w| dst[w] = UInt64::MAX }
+          end
+          pairs.each do |(k, tidx)|
+            bit = 1_u64.unsafe_shl(tidx & 63)
+            if yield k
+              dst[tidx >> 6] |= bit
+            else
+              dst[tidx >> 6] &= ~bit
+            end
+          end
+          # Bits past the end are zero.
+          dst[words - 1] &= UInt64::MAX.unsafe_shr(-len & 63) if words > 0
+        end
+        Arrow::ValidityBitmap.new(buffer, 0, len)
+      ensure
+        Arrow.keep_alive(source)
+      end
+
+      # The rows valid in both `arr` and `val`. Takes ownership of `val`, and of `arr` if it raises.
+      private def combine_validity(arr : Arrow::ColumnArray, val : Arrow::ValidityBitmap, pool : Arrow::MemoryPool) : Arrow::ValidityBitmap?
+        Arrow::ValidityBitmap.combine(arr.validity, val, pool)
+      rescue ex
+        arr.release
+        raise ex
+      ensure
+        val.release
+      end
+
+      # Takes ownership of `arr` and `val`, also if it raises.
       private def attach_validity(arr : Arrow::ColumnArray, val : Arrow::ValidityBitmap?, pool : Arrow::MemoryPool) : Arrow::ColumnArray
         return arr if val.nil?
         case arr
@@ -7905,38 +9276,57 @@ module Arrow
         when Arrow::UInt64Array     then r = Arrow::UInt64Array.new(arr.values.retain, arr.length, val, arr.data_type); arr.release; r
         when Arrow::Float32Array    then r = Arrow::Float32Array.new(arr.values.retain, arr.length, val, arr.data_type); arr.release; r
         when Arrow::Float64Array    then r = Arrow::Float64Array.new(arr.values.retain, arr.length, val, arr.data_type); arr.release; r
+        when Arrow::Float16Array    then r = Arrow::Float16Array.new(arr.values.retain, arr.length, val, arr.data_type); arr.release; r
+        when Arrow::Int256Array     then r = Arrow::Int256Array.new(arr.values.retain, arr.length, val, arr.data_type); arr.release; r
         when Arrow::Decimal128Array then r = Arrow::Decimal128Array.new(arr.values.retain, arr.length, val, arr.data_type); arr.release; r
         when Arrow::BinaryViewArray
-          comb = Arrow::ValidityBitmap.combine(arr.validity, val, pool)
-          val.release
+          comb = combine_validity(arr, val, pool)
           r = Arrow::BinaryViewArray.new(arr.views.retain, arr.data_buffers.map(&.retain), arr.length, comb)
           arr.release
           r
-        when Arrow::BooleanArray then r = Arrow::BooleanArray.new(arr.values.retain, val, arr.length); arr.release; r
-        when Arrow::ListArray    then r = Arrow::ListArray.new(arr.offsets.retain, arr.values.retain, arr.length, val, arr.offset, arr.data_type); arr.release; r
-        when Arrow::StructArray  then r = Arrow::StructArray.new(arr.field_names.dup, arr.children.map(&.retain), arr.length, val, arr.data_type); arr.release; r
+        when Arrow::BooleanArray         then r = Arrow::BooleanArray.new(arr.values.retain, val, arr.length); arr.release; r
+        when Arrow::ListArray            then r = Arrow::ListArray.new(arr.offsets.retain, arr.values.retain, arr.length, val, arr.offset, arr.data_type); arr.release; r
+        when Arrow::MapArray             then r = Arrow::MapArray.new(arr.offsets.retain, arr.entries.retain, arr.length, val, arr.offset, arr.data_type); arr.release; r
+        when Arrow::FixedSizeBinaryArray then r = Arrow::FixedSizeBinaryArray.new(arr.values.retain, arr.length, val, arr.data_type); arr.release; r
+        when Arrow::FixedSizeListArray   then r = Arrow::FixedSizeListArray.new(arr.values.retain, arr.list_size, arr.length, val, arr.data_type); arr.release; r
+        when Arrow::UnionArray           then null_union_rows(arr, val, pool)
+        when Arrow::StructArray          then r = Arrow::StructArray.new(arr.field_names.dup, arr.children.map(&.retain), arr.length, val, arr.data_type); arr.release; r
         when Arrow::Utf8ViewArray
-          builder = Arrow::Utf8ViewArrayBuilder.new(arr.length, pool: pool)
+          comb = combine_validity(arr, val, pool)
+          r = Arrow::Utf8ViewArray.new(arr.views.retain, arr.data_buffers.map(&.retain), arr.length, comb)
+          arr.release
+          r
+        when Arrow::DictionaryArray
+          keys = arr.keys.retain
+          values = arr.values.retain
           begin
-            arr.length.times do |i|
-              if val.null?(i) || arr.null?(i)
-                builder.append_null
-              else
-                builder.append_bytes(arr.raw_bytes(i))
-              end
-            end
-            val.release
-            arr.release
-            builder.finish
+            r = Arrow::DictionaryArray.new(keys, values, val, arr.data_type)
           rescue ex
+            keys.release
+            values.release
             val.release
             arr.release
-            builder.release
             raise ex
           end
-        else
+          arr.release
+          r
+        when Arrow::NullColumnArray
           val.release
           arr
+        else
+          val.release
+          arr.release
+          raise UnsupportedError.new("Cannot mark rows of a #{arr.class} as null")
+        end
+      end
+
+      # Relabels `arr` (owned), which only differs from `dt` in names or nullability.
+      private def relabel(arr : Arrow::ColumnArray, dt : Arrow::DataType) : Arrow::ColumnArray
+        return arr if arr.data_type == dt
+        begin
+          arr.with_data_type(dt)
+        ensure
+          arr.release
         end
       end
 
@@ -7951,6 +9341,12 @@ module Arrow
           r = Arrow::Int32Array.new(arr.values.retain, arr.length, arr.validity.try(&.retain), dt)
           arr.release
           r
+        when Arrow::FixedSizeListArray
+          bytes = arr.values
+          return arr unless dt.fixed_size_binary? && bytes.is_a?(Arrow::UInt8Array)
+          r = Arrow::FixedSizeBinaryArray.new(bytes.values.retain, arr.length, arr.validity.try(&.retain), dt)
+          arr.release
+          r
         else
           arr
         end
@@ -7959,6 +9355,18 @@ module Arrow
       # Allocates an empty (0-length) `Arrow::ColumnArray` matching `dtype` from `pool`.
       def build_empty_array(dtype : DType, pool : Arrow::MemoryPool) : Arrow::ColumnArray
         Arrow::ColumnArray.empty(dtype.to_data_type, pool)
+      end
+
+      private def prim_byte_width(col : Arrow::ColumnArray) : Int32
+        case col
+        when Arrow::Int8Array, Arrow::UInt8Array                        then 1
+        when Arrow::Int16Array, Arrow::UInt16Array, Arrow::Float16Array then 2
+        when Arrow::Int32Array, Arrow::UInt32Array, Arrow::Float32Array then 4
+        when Arrow::Int64Array, Arrow::UInt64Array, Arrow::Float64Array then 8
+        when Arrow::Decimal128Array                                     then 16
+        when Arrow::Int256Array                                         then 32
+        else                                                                 raise UnsupportedError.new("Cannot patch #{col.class}")
+        end
       end
 
       private def raw_prim_ptr(col : Arrow::ColumnArray) : Pointer(UInt8)
@@ -7974,6 +9382,8 @@ module Arrow
         when Arrow::Float32Array    then col.values_ptr.as(Pointer(UInt8))
         when Arrow::Float64Array    then col.values_ptr.as(Pointer(UInt8))
         when Arrow::Decimal128Array then col.values_ptr.as(Pointer(UInt8))
+        when Arrow::Float16Array    then col.values_ptr.as(Pointer(UInt8))
+        when Arrow::Int256Array     then col.values_ptr.as(Pointer(UInt8))
         else                             raise UnsupportedError.new("Not a primitive array: #{col.class}")
         end
       end
@@ -8006,25 +9416,34 @@ module Arrow
         end
       end
 
-      private def extract_scalar(col : Arrow::ColumnArray, i : Int32, dtype : DType) : VortexScalar
+      # Returns row `i` as a scalar, or `nil` for arrays whose rows are not written as one.
+      private def extract_scalar(col : Arrow::ColumnArray, i : Int32, dtype : DType) : VortexScalar?
         return VortexScalar.null if col.null?(i)
-        case col
-        when Arrow::BooleanArray    then VortexScalar.from_bool(col.raw_value(i))
-        when Arrow::Utf8ViewArray   then dtype.storage_dtype.tag.binary? ? VortexScalar.from_bytes(copy_slice(col.raw_bytes(i))) : VortexScalar.from_string(String.new(col.raw_bytes(i)))
-        when Arrow::BinaryViewArray then VortexScalar.from_bytes(copy_slice(col.raw_bytes(i)))
-        when Arrow::Decimal128Array then VortexScalar.from_bytes(encode_i128_le(col.values_ptr[i]))
-        when Arrow::Int8Array       then VortexScalar.from_i64(col.values_ptr[i].to_i64)
-        when Arrow::Int16Array      then VortexScalar.from_i64(col.values_ptr[i].to_i64)
-        when Arrow::Int32Array      then VortexScalar.from_i64(col.values_ptr[i].to_i64)
-        when Arrow::Int64Array      then VortexScalar.from_i64(col.values_ptr[i])
-        when Arrow::UInt8Array      then VortexScalar.from_u64(col.values_ptr[i].to_u64)
-        when Arrow::UInt16Array     then VortexScalar.from_u64(col.values_ptr[i].to_u64)
-        when Arrow::UInt32Array     then VortexScalar.from_u64(col.values_ptr[i].to_u64)
-        when Arrow::UInt64Array     then VortexScalar.from_u64(col.values_ptr[i])
-        when Arrow::Float32Array    then VortexScalar.from_f32(col.values_ptr[i])
-        when Arrow::Float64Array    then VortexScalar.from_f64(col.values_ptr[i])
-        else                             VortexScalar.null
+        if dtype.storage_dtype.tag.decimal? && col.is_a?(Arrow::Int32Array | Arrow::Int64Array)
+          return VortexScalar.from_bytes(encode_i128_le(read_int_at(col, i).to_i128))
         end
+        case col
+        when Arrow::Int256Array          then VortexScalar.from_bytes(encode_i256_le(col.values_ptr[i]))
+        when Arrow::Float16Array         then VortexScalar.new(VortexScalar::Kind::F16, u64_val: col.values_ptr[i].bits.to_u64)
+        when Arrow::FixedSizeBinaryArray then dtype.uuid? ? nil : VortexScalar.from_bytes(copy_slice(col.raw_bytes(i)))
+        when Arrow::BooleanArray         then VortexScalar.from_bool(col.raw_value(i))
+        when Arrow::Utf8ViewArray        then dtype.storage_dtype.tag.binary? ? VortexScalar.from_bytes(copy_slice(col.raw_bytes(i))) : VortexScalar.from_string(String.new(col.raw_bytes(i)))
+        when Arrow::BinaryViewArray      then VortexScalar.from_bytes(copy_slice(col.raw_bytes(i)))
+        when Arrow::Decimal128Array      then VortexScalar.from_bytes(encode_i128_le(col.values_ptr[i]))
+        when Arrow::Int8Array            then VortexScalar.from_i64(col.values_ptr[i].to_i64)
+        when Arrow::Int16Array           then VortexScalar.from_i64(col.values_ptr[i].to_i64)
+        when Arrow::Int32Array           then VortexScalar.from_i64(col.values_ptr[i].to_i64)
+        when Arrow::Int64Array           then VortexScalar.from_i64(col.values_ptr[i])
+        when Arrow::UInt8Array           then VortexScalar.from_u64(col.values_ptr[i].to_u64)
+        when Arrow::UInt16Array          then VortexScalar.from_u64(col.values_ptr[i].to_u64)
+        when Arrow::UInt32Array          then VortexScalar.from_u64(col.values_ptr[i].to_u64)
+        when Arrow::UInt64Array          then VortexScalar.from_u64(col.values_ptr[i])
+        when Arrow::Float32Array         then VortexScalar.from_f32(col.values_ptr[i])
+        when Arrow::Float64Array         then VortexScalar.from_f64(col.values_ptr[i])
+        else                                  nil
+        end
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def add_buffer(buffers : Array(BufferEntry), data : Bytes, align_exp : UInt8) : UInt16
@@ -8042,6 +9461,20 @@ module Arrow
         idx = buffers.size.to_u16
         buffers << BufferEntry.new(data, align_exp, owned_buffer: owned)
         idx
+      end
+
+      # :nodoc:
+      # The largest alignment (as a power of two) among the buffers that hold values of `dtype`.
+      def buffer_alignment(dtype : DType) : UInt8
+        own = dtype.tag.fixed_size_binary? ? fixed_binary_alignment(dtype.fixed_list_size) : 4_u8
+        children = [dtype.ext_storage, dtype.element_dtype].compact.concat(dtype.field_dtypes)
+        children.reduce(own) { |most, child| Math.max(most, buffer_alignment(child)) }
+      end
+
+      # Readers require values whose size is a power of two to be aligned to it, up to 256 bytes.
+      private def fixed_binary_alignment(byte_width : Int32 | UInt32) : UInt8
+        return 0_u8 unless byte_width > 0 && byte_width.popcount == 1
+        Math.min(byte_width.trailing_zeros_count, 8).to_u8
       end
 
       private def align_exp_for(byte_width : Int32) : UInt8
@@ -8080,31 +9513,6 @@ module Arrow
       private def bit_width_u64(v : UInt64) : Int32
         return 0 if v == 0_u64
         64 - v.leading_zeros_count.to_i32
-      end
-
-      private def f16_to_f32(bits : UInt16) : Float32
-        sign = (bits.to_u32 >> 15) & 1_u32
-        exp = (bits.to_u32 >> 10) & 0x1F_u32
-        mant = bits.to_u32 & 0x3FF_u32
-        f32_bits = if exp == 0_u32
-                     if mant == 0_u32
-                       sign << 31
-                     else
-                       e = -14
-                       m = mant
-                       while (m & 0x400_u32) == 0_u32
-                         m <<= 1
-                         e -= 1
-                       end
-                       m &= 0x3FF_u32
-                       (sign << 31) | (((e + 127).to_u32) << 23) | (m << 13)
-                     end
-                   elsif exp == 31_u32
-                     (sign << 31) | (0xFF_u32 << 23) | (mant << 13)
-                   else
-                     (sign << 31) | (((exp + 112_u32) & 0xFF_u32) << 23) | (mant << 13)
-                   end
-        f32_bits.unsafe_as(Float32)
       end
 
       private def copy_slice(src : Bytes) : Bytes
